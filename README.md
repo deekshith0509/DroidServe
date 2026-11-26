@@ -38,6 +38,7 @@ No internet connection required. No data leaves your local network. No accounts.
 | **Inline preview** | Images, PDFs, text, code, and extensionless files render directly in the browser |
 | **Thumbnails & gallery** | Server-rendered image/video thumbnails, a grid/gallery view (toggle, remembered per device), duration/resolution badges, and an in-browser image lightbox — prev/next, zoom, slideshow, swipe, EXIF |
 | **Download anything** | Every file row has a ⬇ download button; folders download as ZIP |
+| **Upload from the browser** | Opt-in (off by default). Drag-drop or pick files **or** a whole folder into the current directory with live per-file progress/throughput; any size streams straight to storage in constant memory, resumes after a Wi-Fi drop, and lands atomically (never a half-written file). Auth + CSRF-protected |
 | **Music library** | A dedicated 🎵 tab: folder-grouped albums, lazy cover art, search, a folder playlist, and FLAC streaming — in the web UI and on the TV |
 | **Send links to the TV** | Paste any video/stream URL on the phone (native field, the Share sheet from any app, or the web 🔗 tab) — DroidServe resolves watch/embed pages to the **direct stream** and it appears on the TV instantly to open in VLC/MX/Kodi. Links that can't be resolved show a ⚠️ badge and open in a browser instead — nothing dead-ends |
 | **Playlist import (📋)** | Paste an `.m3u`/`.m3u8` playlist URL or pick a file from disk in the 🔗 tab → Preview shows channel count + sample names → confirm imports all channels into the TV Links screen at once. Supports any EXTM3U source (IPTV, personal playlists, `iptv-org/iptv`) |
@@ -148,9 +149,17 @@ The native-client API used by the TV app and accessible from any HTTP client.
 | `/thumb/<path>?w=160\|320\|480` | GET | Cached WebP thumbnail |
 | `/meta/<path>` | GET | Media metadata (dimensions, duration, title, artist) |
 | `/<path>` | GET/HEAD | File serving (range requests, `?m3u=1`, `?vtt=1`, `?dl=1`, `?zip=1`) |
-| `*` | OPTIONS | CORS preflight |
+| `/api/upload/<dir>/<name>` | **PUT** | One-shot streaming upload into `<dir>` (raw body, O(1) memory) |
+| `/api/upload` | **POST** | Create a resumable (tus-style) upload — `Upload-Length` + `X-Upload-Name`/`X-Upload-Dir`; returns `Location` |
+| `/api/upload/tus/<id>` | **HEAD** | Resume offset (`Upload-Offset` = current bytes received) |
+| `/api/upload/tus/<id>` | **PATCH** | Append a chunk at `Upload-Offset`; last chunk atomically publishes the file |
+| `/api/upload/tus/<id>` | **DELETE** | Cancel an upload and reap its scratch file |
+| `/api/upload` | **POST** | `multipart/form-data` no-JS `<form>` fallback |
+| `*` | OPTIONS | CORS preflight (+ `Tus-*` capability advertisement when uploads are enabled) |
 
 All responses include `Access-Control-Allow-Origin: *`. Token auth via `?tok=<token>` works on every route for external player compatibility.
+
+**Uploads are off by default** (enable with *Settings → Allow uploads*). When on, every write requires auth plus — for ambient (cookie / password-less) requests — a same-origin `Origin`/`Referer` and the page's CSRF token in `X-Droidserve-CSRF`; `Authorization`/`?tok=` requests are intrinsically CSRF-exempt. Bytes stream straight into a hidden `<id>.part` SAF file and only become visible under their real name via an atomic rename after the full declared length verifies — a crash never leaves a corrupt file. Name collisions auto-suffix `name (1).ext` by default (per-upload override: keep-both / overwrite / skip). The browser UI adds drag-drop, a file **and** folder (`webkitdirectory`) picker, per-file progress/throughput, and retry/resume; files ≥ 256 MB use the resumable chunked path so a Wi-Fi drop or screen-off doze resumes instead of restarting.
 
 ---
 
@@ -308,6 +317,16 @@ dependencies {
 - **Subtitles** → drop a `movie.srt` (or `movie.en.srt`) next to `movie.mp4`; it appears as a subtitle track in the player
 - **On a TV / with a remote** → use the arrow keys to move between items and press OK to open
 
+### Uploading files (opt-in)
+
+Turn on **Allow uploads** in the app settings (off by default). Then, in any folder in the web UI:
+
+- **⬆ Upload** picks one or more files; **⬆ Folder** uploads an entire folder tree (sub-folders are recreated on the phone).
+- **Drag-drop** files anywhere on the page.
+- A queue panel shows each file's progress and speed; failed items get a **Retry** (large uploads resume from where they stopped rather than restarting).
+- If a name already exists, the per-upload selector chooses **Keep both** (auto-suffix, default), **Overwrite**, or **Skip**.
+- Uploads require the password if one is set; with no password they are still protected against cross-site requests (same-origin + CSRF token).
+
 ### Sending a link to the TV
 
 With the TV app connected to the phone, push a web video to it without typing on the remote:
@@ -350,6 +369,7 @@ The launcher icon is drawn entirely in code — no PNG, no SVG file imported fro
 - Password protection uses HTTP Basic Auth — credentials are Base64-encoded, not encrypted; use on trusted networks
 - Path traversal attacks (`../`) are blocked at the request parsing layer
 - Hidden files (`.dotfiles`, `__system`) are never listed or served
+- The server is **read-only unless you enable uploads**; the upload endpoint then requires authentication and is CSRF/same-origin protected, filenames are sanitised to a single safe segment, and uploads land atomically (write-to-`.part` → verify → rename)
 
 ---
 
