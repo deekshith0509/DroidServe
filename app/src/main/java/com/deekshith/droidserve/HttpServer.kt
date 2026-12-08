@@ -17,6 +17,9 @@ import androidx.core.app.NotificationCompat
 import fi.iki.elonen.NanoHTTPD
 import kotlinx.coroutines.*
 import java.io.*
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.util.Collections
 import java.util.concurrent.*
 import java.util.concurrent.atomic.AtomicInteger
@@ -1909,9 +1912,11 @@ class ServerForegroundService : Service() {
     private var httpServer: HttpServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
     private var keepAlive: SilentAudioKeepAlive? = null
     private var nsd: NsdAdvertiser? = null
     private var autoStopJob: Job? = null
+    private var heartbeatJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     // Single-flight refresh: a new connectivity event cancels the previous pending refresh so
     // rapid toggles can never run overlapping mDNS re-registers (which would leak a listener).
@@ -2143,17 +2148,28 @@ class ServerForegroundService : Service() {
     }
 
     // Keep CPU and Wi-Fi awake during transfers so downloads don't stall when the screen sleeps.
-    @Suppress("DEPRECATION")  // WIFI_MODE_FULL_HIGH_PERF still works; no equivalent across minSdk 24
+    @Suppress("DEPRECATION")  // FULL_HIGH_PERF is the pre-API-29 fallback for FULL_LOW_LATENCY
     private fun acquireLocks() {
         if (wakeLock == null) {
             wakeLock = (getSystemService(POWER_SERVICE) as PowerManager)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DroidServe::server")
                 .also { it.setReferenceCounted(false); it.acquire() }
         }
+        val wifi = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
         if (wifiLock == null) {
-            wifiLock = (applicationContext.getSystemService(WIFI_SERVICE) as WifiManager)
-                .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "DroidServe::wifi")
+            // FULL_HIGH_PERF is a no-op on API 29+; LOW_LATENCY is its functional replacement.
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            wifiLock = wifi.createWifiLock(mode, "DroidServe::wifi")
                 .also { it.setReferenceCounted(false); it.acquire() }
+        }
+        // Without a multicast lock the Wi-Fi driver filters incoming broadcast/multicast frames to
+        // save power — including the ARP requests LAN peers broadcast to find us, which left the
+        // server unreachable until the phone transmitted first. Holding it lets us answer ARP while
+        // idle, so other devices can reach us without the phone initiating contact.
+        if (multicastLock == null) {
+            multicastLock = wifi.createMulticastLock("DroidServe::mcast")
+                .also { it.setReferenceCounted(false); try { it.acquire() } catch (_: Exception) {} }
         }
         // Aggressive OEM ROMs (Transsion XOS/PowerGenie, MIUI, etc.) freeze a backgrounded
         // process's threads even with a foreground service + wakelock, stalling downloads
@@ -2162,15 +2178,38 @@ class ServerForegroundService : Service() {
         if (keepAlive == null) {
             keepAlive = SilentAudioKeepAlive().also { try { it.start() } catch (_: Exception) {} }
         }
+        startHeartbeat()
+    }
+
+    // Belt-and-suspenders against Wi-Fi power save: a tiny periodic broadcast keeps the radio
+    // transmitting, so it stays in a responsive state and answers peers' ARP promptly instead of
+    // parking in deep sleep. Best-effort — send failures are ignored.
+    private fun startHeartbeat() {
+        if (heartbeatJob?.isActive == true) return
+        heartbeatJob = serviceScope.launch {
+            val payload = "DroidServe".toByteArray()
+            val bcast = InetAddress.getByName("255.255.255.255")
+            while (isActive) {
+                try {
+                    DatagramSocket().use { s ->
+                        s.broadcast = true
+                        s.send(DatagramPacket(payload, payload.size, bcast, currentPort))
+                    }
+                } catch (_: Exception) {}
+                delay(12_000)
+            }
+        }
     }
 
     private fun releaseLocks() {
+        heartbeatJob?.cancel(); heartbeatJob = null
         try { nsd?.unregister() } catch (_: Exception) {}
         nsd = null
         try { wakeLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
         try { wifiLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+        try { multicastLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
         try { keepAlive?.stop() } catch (_: Exception) {}
-        wakeLock = null; wifiLock = null; keepAlive = null
+        wakeLock = null; wifiLock = null; multicastLock = null; keepAlive = null
     }
 
     private fun startForegroundCompat(n: Notification) {

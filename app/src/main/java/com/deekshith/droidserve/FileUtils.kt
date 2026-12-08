@@ -507,6 +507,11 @@ window.addEventListener('drop',function(e){e.preventDefault();dc=0;dz.hidden=tru
 // ── File management: delete, rename, new folder ───────────────────────────
 function fmHeaders(){return{'X-Droidserve-CSRF':CFG.csrf};}
 function encPath(p){return p.split('/').filter(function(s){return s.length;}).map(encodeURIComponent).join('/');}
+// Abort after 15s so a dropped/power-saved connection surfaces an error instead of a stuck spinner.
+function fmFetch(url,opts){opts=opts||{};opts.credentials='same-origin';opts.headers=fmHeaders();
+var ac=('AbortController' in window)?new AbortController():null;if(!ac)return fetch(url,opts);
+opts.signal=ac.signal;var tm=setTimeout(function(){ac.abort();},15000);
+return fetch(url,opts).finally(function(){clearTimeout(tm);});}
 
 // Delete
 document.addEventListener('click',function(e){
@@ -514,7 +519,7 @@ var b=e.target.closest&&e.target.closest('.btn-del');if(!b)return;
 var p=b.dataset.path,nm=b.closest('.item').dataset.name;
 if(!confirm('Delete "'+nm+'"? This cannot be undone.'))return;
 b.disabled=true;b.textContent='…';
-fetch('/api/files/'+encPath(p),{method:'DELETE',headers:fmHeaders(),credentials:'same-origin'})
+fmFetch('/api/files/'+encPath(p),{method:'DELETE'})
 .then(function(r){if(!r.ok)throw 0;var it=b.closest('.item');it.remove();all=all.filter(function(x){return x!==it;});orig=orig.filter(function(x){return x!==it;});T=all.length;upd();})
 .catch(function(){b.disabled=false;b.textContent='🗑';alert('Delete failed.');});
 });
@@ -528,7 +533,7 @@ renInp.addEventListener('keydown',function(e){if(e.key==='Enter')doRename();else
 function doRename(){
 var nm=renInp.value.trim();if(!nm)return;
 document.getElementById('dlg-ren-ok').disabled=true;document.getElementById('dlg-ren-ok').textContent='…';
-fetch('/api/rename?path='+encodeURIComponent(renPath)+'&name='+encodeURIComponent(nm),{method:'PATCH',headers:fmHeaders(),credentials:'same-origin'})
+fmFetch('/api/rename?path='+encodeURIComponent(renPath)+'&name='+encodeURIComponent(nm),{method:'PATCH'})
 .then(function(r){return r.ok?r.json():Promise.reject(r.status);})
 .then(function(d){renDlg.classList.remove('on');if(renBtn){var item=renBtn.closest('.item');if(item){item.dataset.name=d.name;var nameEl=item.querySelector('.name');if(nameEl)nameEl.textContent=d.name;}}})
 .catch(function(){alert('Rename failed.');})
@@ -552,7 +557,7 @@ mkdirInp.addEventListener('keydown',function(e){if(e.key==='Enter')doMkdir();els
 function doMkdir(){
 var nm=mkdirInp.value.trim();if(!nm)return;
 var okBtn=document.getElementById('dlg-mkdir-ok');okBtn.disabled=true;okBtn.textContent='…';
-fetch('/api/mkdir?path='+encodeURIComponent(CFG.dir)+'&name='+encodeURIComponent(nm),{method:'POST',headers:fmHeaders(),credentials:'same-origin'})
+fmFetch('/api/mkdir?path='+encodeURIComponent(CFG.dir)+'&name='+encodeURIComponent(nm),{method:'POST'})
 .then(function(r){return r.ok?r.json():Promise.reject(r.status===409?'Already exists':'Create failed');})
 .then(function(){mkdirDlg.classList.remove('on');setTimeout(function(){location.reload();},300);})
 .catch(function(msg){alert(typeof msg==='string'?msg:'Create folder failed.');})
