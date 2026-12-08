@@ -838,7 +838,7 @@ a:focus-visible,button:focus-visible,input:focus-visible{outline:none}
 .info-foot[open] .info-h{border-bottom:1px solid var(--bd);color:var(--ac)}
 .info-foot>:not(summary){padding:8px 14px 0}
 /* ── Fiori Dialog (rename / new folder) ──────────────────────────────────── */
-.ds-dlg{position:fixed;inset:0;z-index:10000;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,.55);backdrop-filter:blur(2px)}
+.ds-dlg{position:fixed;inset:0;z-index:10000;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,.55);-webkit-backdrop-filter:blur(2px);backdrop-filter:blur(2px)}
 .ds-dlg.on{display:flex}
 .ds-dlg-box{background:var(--sf);border:1px solid var(--bd);border-radius:var(--radius);box-shadow:0 8px 32px rgba(0,0,0,.4);width:min(400px,94vw);overflow:hidden}
 .ds-dlg-hd{padding:14px 16px;border-bottom:1px solid var(--bd);font-weight:600;font-size:15px;color:var(--tx)}
@@ -1043,7 +1043,11 @@ var m=more.nextElementSibling;
 if(m.classList.contains('open')){closeMenus();return;}
 closeMenus();
 var r=more.getBoundingClientRect();
-m.style.top=(r.bottom+2)+'px';m.style.right=(window.innerWidth-r.right)+'px';
+var top=r.bottom+2, right=window.innerWidth-r.right;
+var mw=m.offsetWidth||180, mh=m.offsetHeight||160;
+if(top+mh>window.innerHeight)top=Math.max(0,window.innerHeight-mh-4);
+if(right+mw>window.innerWidth)right=4;
+m.style.top=top+'px';m.style.right=right+'px';
 m.classList.add('open');
 return;}
 if(!e.target.closest('.item-menu'))closeMenus();
