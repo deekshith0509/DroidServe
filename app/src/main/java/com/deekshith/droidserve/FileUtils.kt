@@ -496,8 +496,7 @@ function chunks(it,url,offset){
     xhr.send(blob);
   });
 }
-document.getElementById('upbtn').onclick=function(){upfile.click();};
-document.getElementById('upfolderbtn').onclick=function(){updir.click();};
+document.getElementById('upbtn').onclick=function(){closeMenus();upfile.click();};
 upfile.onchange=function(){addFiles(upfile.files,false);upfile.value='';};
 updir.onchange=function(){addFiles(updir.files,true);updir.value='';};
 document.getElementById('upq-x').onclick=function(){q.hidden=true;};
@@ -511,22 +510,6 @@ window.addEventListener('drop',function(e){e.preventDefault();dc=0;dz.hidden=tru
 // ── File management: delete, rename, new folder ───────────────────────────
 function fmHeaders(){return{'X-Droidserve-CSRF':CFG.csrf};}
 function encPath(p){return p.split('/').filter(function(s){return s.length;}).map(encodeURIComponent).join('/');}
-
-// Overflow menu — position:fixed escapes overflow:hidden on the card
-function closeMenus(){document.querySelectorAll('.item-menu.open').forEach(function(x){x.classList.remove('open');});}
-document.addEventListener('click',function(e){
-var more=e.target.closest&&e.target.closest('.btn-more');
-if(more){
-e.stopPropagation();
-var m=more.nextElementSibling;
-if(m.classList.contains('open')){closeMenus();return;}
-closeMenus();
-var r=more.getBoundingClientRect();
-m.style.top=(r.bottom+2)+'px';m.style.right=(window.innerWidth-r.right)+'px';
-m.classList.add('open');
-return;}
-if(!e.target.closest('.item-menu'))closeMenus();
-});
 
 // Delete
 document.addEventListener('click',function(e){
@@ -556,7 +539,7 @@ fetch('/api/rename?path='+encodeURIComponent(renPath)+'&name='+encodeURIComponen
 }
 document.addEventListener('click',function(e){
 var b=e.target.closest&&e.target.closest('.btn-ren');if(!b)return;
-renPath=b.dataset.path;renBtn=b;
+closeMenus();renPath=b.dataset.path;renBtn=b;
 renInp.value=b.dataset.name||'';
 renTtl.textContent='Rename: '+(b.dataset.name||'');
 renDlg.classList.add('on');
@@ -565,7 +548,7 @@ setTimeout(function(){renInp.select();},50);
 
 // New folder dialog
 var mkdirDlg=document.getElementById('dlg-mkdir'),mkdirInp=document.getElementById('dlg-mkdir-inp');
-document.getElementById('mkdirbtn').onclick=function(){mkdirInp.value='';mkdirDlg.classList.add('on');setTimeout(function(){mkdirInp.focus();},50);};
+document.getElementById('mkdirbtn').onclick=function(){closeMenus();mkdirInp.value='';mkdirDlg.classList.add('on');setTimeout(function(){mkdirInp.focus();},50);};
 document.getElementById('dlg-mkdir-cl').onclick=function(){mkdirDlg.classList.remove('on');};
 document.getElementById('dlg-mkdir-ok').onclick=function(){doMkdir();};
 mkdirInp.addEventListener('keydown',function(e){if(e.key==='Enter')doMkdir();else if(e.key==='Escape')mkdirDlg.classList.remove('on');});
@@ -853,7 +836,7 @@ a:focus-visible,button:focus-visible,input:focus-visible{outline:none}
 .info-foot[open] .info-h{border-bottom:1px solid var(--bd);color:var(--ac)}
 .info-foot>:not(summary){padding:8px 14px 0}
 /* ── Fiori Dialog (rename / new folder) ──────────────────────────────────── */
-.ds-dlg{position:fixed;inset:0;z-index:2000;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,.55);backdrop-filter:blur(2px)}
+.ds-dlg{position:fixed;inset:0;z-index:10000;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,.55);backdrop-filter:blur(2px)}
 .ds-dlg.on{display:flex}
 .ds-dlg-box{background:var(--sf);border:1px solid var(--bd);border-radius:var(--radius);box-shadow:0 8px 32px rgba(0,0,0,.4);width:min(400px,94vw);overflow:hidden}
 .ds-dlg-hd{padding:14px 16px;border-bottom:1px solid var(--bd);font-weight:600;font-size:15px;color:var(--tx)}
@@ -1047,6 +1030,22 @@ var root=document.documentElement,tg=document.getElementById('tg');
 function applyTheme(t){root.setAttribute('data-t',t);tg.textContent=t==='light'?'☀️':'🌙';}
 applyTheme(localStorage.getItem('ds-theme')||(window.matchMedia&&matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'));
 tg.addEventListener('click',function(){var t=root.getAttribute('data-t')==='light'?'dark':'light';localStorage.setItem('ds-theme',t);applyTheme(t);});
+
+// ⋮ overflow menu — position:fixed escapes overflow:hidden on the card
+function closeMenus(){document.querySelectorAll('.item-menu.open').forEach(function(x){x.classList.remove('open');});}
+document.addEventListener('click',function(e){
+var more=e.target.closest&&e.target.closest('.btn-more');
+if(more){
+e.stopPropagation();
+var m=more.nextElementSibling;
+if(m.classList.contains('open')){closeMenus();return;}
+closeMenus();
+var r=more.getBoundingClientRect();
+m.style.top=(r.bottom+2)+'px';m.style.right=(window.innerWidth-r.right)+'px';
+m.classList.add('open');
+return;}
+if(!e.target.closest('.item-menu'))closeMenus();
+});
 
 var ls=document.getElementById('ls'),st=document.getElementById('st'),em=document.getElementById('em'),q=document.getElementById('q');
 var all=Array.from(ls.querySelectorAll('.item[data-name]')),orig=all.slice(),T=all.length;
