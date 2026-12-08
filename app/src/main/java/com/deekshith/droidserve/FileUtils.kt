@@ -520,7 +520,7 @@ var p=b.dataset.path,nm=b.closest('.item').dataset.name;
 if(!confirm('Delete "'+nm+'"? This cannot be undone.'))return;
 b.disabled=true;b.textContent='…';
 fmFetch('/api/files/'+encPath(p),{method:'DELETE'})
-.then(function(r){if(!r.ok)throw 0;var it=b.closest('.item');it.remove();all=all.filter(function(x){return x!==it;});orig=orig.filter(function(x){return x!==it;});T=all.length;upd();})
+.then(function(r){if(!r.ok)throw 0;var it=b.closest('.item');it.remove();if(typeof dsAfterDelete==='function')dsAfterDelete(it);})
 .catch(function(){b.disabled=false;b.textContent='🗑';alert('Delete failed.');});
 });
 
@@ -1056,6 +1056,8 @@ if(!e.target.closest('.item-menu'))closeMenus();
 var ls=document.getElementById('ls'),st=document.getElementById('st'),em=document.getElementById('em'),q=document.getElementById('q');
 var all=Array.from(ls.querySelectorAll('.item[data-name]')),orig=all.slice(),T=all.length;
 function upd(){var v=0,s=q.value.toLowerCase();all.forEach(function(e){var ok=!s||e.dataset.name.toLowerCase().indexOf(s)>=0;e.style.display=ok?'':'none';if(ok)v++;});st.textContent=v+(v!==T?' of '+T:'')+' item'+(T!==1?'s':'');em.textContent=T===0?'This folder is empty.':'No items match your filter.';em.style.display=v===0?'':'none';}
+// Exposed so the upload <script> (a separate IIFE) can reuse these helpers across scopes.
+window.closeMenus=closeMenus;window.dsAfterDelete=function(it){all=all.filter(function(x){return x!==it;});orig=orig.filter(function(x){return x!==it;});T=all.length;upd();};
 upd();
 var t;q.addEventListener('input',function(){clearTimeout(t);t=setTimeout(upd,60);});
 // '/' focuses the filter box for quick keyboard search
