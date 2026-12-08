@@ -203,23 +203,28 @@ object FileUtils {
 
         sb.append(HTML_HEAD_3)
 
-        // Toolbar: current-folder ZIP + sort controls
+        // Toolbar: status · actions · [spacer] · sort · view-toggle
         sb.append("""<div class="tb"><span class="st" id="st"></span>""")
+        // Action group: upload / mkdir / zip
+        val hasActions = allowUploads || allowZip
+        if (hasActions) {
+            sb.append("""<div class="tb-acts">""")
+            if (allowUploads) {
+                sb.append("""<button class="sb up" id="upbtn" title="Upload files" aria-label="Upload files">⬆ <span>Upload</span></button>""")
+                sb.append("""<button class="sb mkdir" id="mkdirbtn" title="New folder" aria-label="New folder">+ <span>Folder</span></button>""")
+            }
+            if (allowZip) {
+                val here = encodePath(urlPath)
+                val zipHref = if (here.isEmpty()) "/?zip=1" else "/$here?zip=1"
+                sb.append("""<a class="sb zipall" href="""").append(zipHref).append(tokAmp)
+                sb.append("""" aria-label="Download ZIP">⬇ ZIP</a>""")
+            }
+            sb.append("</div>")
+        }
+        // Push sort + view to the right
+        sb.append("""<div class="tb-gap"></div>""")
+        sb.append("""<select class="sort-sel" id="sortsel" aria-label="Sort order"><option value="t">Date ↓</option><option value="n">Name</option><option value="s">Size ↓</option></select>""")
         sb.append("""<button class="sb" id="viewtg" title="Grid / list view" aria-label="Toggle grid or list view">⊞ Grid</button>""")
-        if (allowUploads) {
-            sb.append("""<button class="sb up" id="upbtn" title="Upload files to this folder" aria-label="Upload files">⬆ Upload</button>""")
-            sb.append("""<button class="sb up" id="upfolderbtn" title="Upload a whole folder here" aria-label="Upload folder">⬆ Folder</button>""")
-        }
-        if (allowZip) {
-            val here = encodePath(urlPath)
-            val zipHref = if (here.isEmpty()) "/?zip=1" else "/$here?zip=1"
-            sb.append("""<a class="sb zipall" href="""").append(zipHref).append(tokAmp)
-            sb.append("""" aria-label="Download this folder as ZIP">⬇ Folder ZIP</a>""")
-        }
-        sb.append("""<button class="sb on" data-s="d">Default</button>""")
-        sb.append("""<button class="sb" data-s="n">Name</button>""")
-        sb.append("""<button class="sb" data-s="s">Size ↓</button>""")
-        sb.append("""<button class="sb" data-s="t">Date ↓</button>""")
         sb.append("</div>")   // close .tb
 
         // Upload affordances (only when the server allows writes). Drag-drop is wired to the
@@ -232,7 +237,7 @@ object FileUtils {
             val parent = encodePath(urlPath.trimEnd('/').substringBeforeLast('/', ""))
             sb.append("""<div class="item dir parent"><a class="item-main" href="/""")
             sb.append(parent)
-            sb.append(""""><span class="icon">⬆️</span><div class="info"><div class="name">..</div><div class="meta">Parent folder</div></div></a></div>""")
+            sb.append(""""><span class="icon">←</span><div class="info"><span class="name">Parent folder</span></div></a></div>""")
         }
 
         sb.append("""<div class="list" id="ls">""")
@@ -260,14 +265,23 @@ object FileUtils {
             val href  = if (base.isEmpty()) enc else "$base/$enc"
 
             if (e.isDirectory) {
-                sb.append("""<div class="item dir" data-name="${escHtml(eName)}" data-size="-1">""")
+                val rawDirPath = if (urlPath.isEmpty()) eName else "${urlPath.trimEnd('/')}/$eName"
+                sb.append("""<div class="item dir" data-name="${escHtml(eName)}" data-size="-1" data-path="${escHtml(rawDirPath)}">""")
                 sb.append("""<a class="item-main" href="/""").append(href).append("""">""")
                 sb.append("""<span class="thumb-wrap"><span class="icon">📁</span></span>""")
                 sb.append("""<div class="info"><div class="name">""").append(escHtml(eName))
-                sb.append("""</div><div class="meta">Directory</div></div></a>""")
-                if (allowZip) {
-                    val zipHref = "/$href?zip=1$tokAmp"
-                    sb.append("""<a class="btn-zip" href="""").append(zipHref).append("""" aria-label="Download folder as ZIP">⬇ ZIP</a>""")
+                sb.append("""</div></div></a>""")
+                if (allowZip || allowUploads) {
+                    sb.append("""<div class="item-actions"><button class="btn-more" title="More actions" aria-label="More actions">⋮</button><div class="item-menu">""")
+                    if (allowZip) {
+                        val zipHref = "/$href?zip=1$tokAmp"
+                        sb.append("""<a class="imenu-item" href="""").append(zipHref).append("""" aria-label="Download folder as ZIP"><span class="iico">⬇</span><span class="itxt"> Download ZIP</span></a>""")
+                    }
+                    if (allowUploads) {
+                        sb.append("""<button class="imenu-item btn-ren" data-path="${escHtml(rawDirPath)}" data-name="${escHtml(eName)}" aria-label="Rename ${escHtml(eName)}"><span class="iico">✏</span><span class="itxt"> Rename</span></button>""")
+                        sb.append("""<button class="imenu-item btn-del" data-path="${escHtml(rawDirPath)}" aria-label="Delete ${escHtml(eName)}"><span class="iico">🗑</span><span class="itxt"> Delete</span></button>""")
+                    }
+                    sb.append("</div></div>")
                 }
                 sb.append("</div>")
             } else {
@@ -303,7 +317,8 @@ object FileUtils {
                 // else (mkv/avi/mov/…) is routed straight to the OS's native player.
                 val inlineAttr = if (isBrowserPlayable(eName)) """ data-inline="1"""" else ""
                 // Every file carries its mime so client JS can offer "open with" (Android chooser).
-                sb.append("""<div class="item file" data-name="${escHtml(eName)}" data-size="${e.size}" data-date="${e.lastModified}" data-mime="${escHtml(mime)}"$playAttr$subsAttr$thumbAttr$inlineAttr>""")
+                val rawFilePath = if (urlPath.isEmpty()) eName else "${urlPath.trimEnd('/')}/$eName"
+                sb.append("""<div class="item file" data-name="${escHtml(eName)}" data-size="${e.size}" data-date="${e.lastModified}" data-mime="${escHtml(mime)}" data-path="${escHtml(rawFilePath)}"$playAttr$subsAttr$thumbAttr$inlineAttr>""")
                 // Tapping the name opens the file directly: the browser plays/shows it inline
                 // where it can; on Android, JS below hands it to the OS "open with" chooser
                 // (VLC/MX for video, etc.). The ⬇ button is the only download action.
@@ -312,19 +327,22 @@ object FileUtils {
                 sb.append("""<div class="info"><div class="name">""").append(escHtml(eName))
                 sb.append("""</div><div class="meta">""").append(escHtml(meta))
                 sb.append("</div></div></a>")
-                // "Play on TV" — only for streamable media. Casts this file to a DroidServe TV
-                // app on the same network via /api/cast; the TV opens it in its own native
-                // player (VLC/MX/etc). data-path carries the encoded relative path.
-                if (isVideo || isAudio) {
-                    val rawPath = if (urlPath.isEmpty()) eName else "${urlPath.trimEnd('/')}/$eName"
-                    sb.append("""<button class="btn-tv" data-path="""").append(escHtml(rawPath))
-                    sb.append("""" title="Play on TV" aria-label="Play on TV">📺</button>""")
-                }
-                // Download button pinned to the right edge. Shown only when downloads are
-                // allowed; with the option off the server is preview/stream-only.
-                if (allowDownload) {
-                    sb.append("""<a class="btn-dl" href="/""").append(href)
-                    sb.append("""?dl=1""").append(tokAmp).append("""" download="${escHtml(eName)}" title="Download" aria-label="Download ${escHtml(eName)}">⬇</a>""")
+                if (isVideo || isAudio || allowDownload || allowUploads) {
+                    sb.append("""<div class="item-actions"><button class="btn-more" title="More actions" aria-label="More actions">⋮</button><div class="item-menu">""")
+                    if (isVideo || isAudio) {
+                        val rawPath = if (urlPath.isEmpty()) eName else "${urlPath.trimEnd('/')}/$eName"
+                        sb.append("""<button class="imenu-item btn-tv" data-path="""").append(escHtml(rawPath))
+                        sb.append("""" aria-label="Play on TV"><span class="iico">📺</span><span class="itxt"> Play on TV</span></button>""")
+                    }
+                    if (allowDownload) {
+                        sb.append("""<a class="imenu-item btn-dl" href="/""").append(href)
+                        sb.append("""?dl=1""").append(tokAmp).append("""" download="${escHtml(eName)}" aria-label="Download ${escHtml(eName)}"><span class="iico">⬇</span><span class="itxt"> Download</span></a>""")
+                    }
+                    if (allowUploads) {
+                        sb.append("""<button class="imenu-item btn-ren" data-path="${escHtml(rawFilePath)}" data-name="${escHtml(eName)}" aria-label="Rename ${escHtml(eName)}"><span class="iico">✏</span><span class="itxt"> Rename</span></button>""")
+                        sb.append("""<button class="imenu-item btn-del" data-path="${escHtml(rawFilePath)}" aria-label="Delete ${escHtml(eName)}"><span class="iico">🗑</span><span class="itxt"> Delete</span></button>""")
+                    }
+                    sb.append("</div></div>")
                 }
                 sb.append("</div>")
             }
@@ -334,19 +352,17 @@ object FileUtils {
         // so the footer sits outside #ls and is never touched by sort/filter.
         sb.append("""</div><div class="empty" id="em" style="display:none">No items match your filter.</div>""")
 
-        // Transparency footer — counts, totals, and live server/network facts (nothing hidden)
+        // Transparency footer — collapsible; counts + live server facts
         val fileCount  = entries.count { !it.isDirectory }
         val dirCount   = entries.size - fileCount
         val totalBytes = entries.filter { !it.isDirectory }.sumOf { it.size }
-        sb.append("""<div class="info-foot">""")
-        sb.append("""<div class="info-h">ℹ️ Server info</div>""")
-        sb.append("$fileCount files · $dirCount folders · ")
-        sb.append(escHtml(formatSize(totalBytes))).append(" in this folder<br>")
+        val sizeLabel = if (dirCount > 0) "${formatSize(totalBytes)} in files here" else formatSize(totalBytes)
+        sb.append("""<details class="info-foot"><summary class="info-h">$fileCount files · $dirCount folders · ${escHtml(sizeLabel)}</summary>""")
         for ((k, v) in serverFacts) {
             sb.append(escHtml(k)).append(": ").append(escHtml(v)).append("<br>")
         }
         sb.append("Generated ").append(escHtml(formatDate(System.currentTimeMillis())))
-        sb.append("</div>")
+        sb.append("</details>")
 
         if (allowUploads) emitUploadScript(sb, urlPath, csrfToken ?: "", maxUploadBytes, overwritePolicy)
 
@@ -359,25 +375,23 @@ object FileUtils {
     private fun emitUploadUi(sb: StringBuilder, overwritePolicy: String, urlPath: String) {
         fun sel(v: String) = if (v == overwritePolicy) " selected" else ""
         sb.append("""<style>
-.sb.up{border-color:var(--dl);color:var(--dl)}
-.updz{position:fixed;inset:0;z-index:300;background:rgba(14,165,233,.14);display:flex;align-items:center;justify-content:center;pointer-events:none;border:3px dashed var(--ac)}.updz[hidden]{display:none}
-.updz-in{background:var(--sf);border:1px solid var(--ac);color:var(--ac);padding:20px 28px;border-radius:14px;font-size:18px;font-weight:700;box-shadow:var(--sh)}
-.upq{position:fixed;right:12px;bottom:12px;z-index:320;width:min(360px,calc(100vw - 24px));background:var(--sf);border:1px solid var(--bd);border-radius:14px;box-shadow:var(--sh);overflow:hidden}
+.updz{position:fixed;inset:0;z-index:300;background:rgba(0,112,242,.1);display:flex;align-items:center;justify-content:center;pointer-events:none;border:3px dashed var(--ac)}.updz[hidden]{display:none}
+.updz-in{background:var(--sf);border:1px solid var(--ac);color:var(--ac);padding:20px 28px;border-radius:var(--radius);font-size:17px;font-weight:700;box-shadow:var(--sh)}
+.upq{position:fixed;right:12px;bottom:12px;z-index:320;width:min(360px,calc(100vw - 24px));background:var(--sf);border:1px solid var(--bd);border-radius:var(--radius);box-shadow:0 4px 16px rgba(0,0,0,.3);overflow:hidden}
 .upq-h{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--bd);font-weight:700;font-size:14px}
 .upq-h .gro{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.upovr{background:var(--sf2);color:var(--tx);border:1px solid var(--bd);border-radius:6px;font-size:11px;padding:2px}
-.upq-x{background:none;border:none;color:var(--mu);font-size:16px;cursor:pointer;line-height:1}
+.upovr{background:var(--sf2);color:var(--tx);border:1px solid var(--bd);border-radius:4px;font-size:11px;padding:2px;font-family:inherit}
+.upq-x{background:none;border:none;color:var(--mu);font-size:16px;cursor:pointer;line-height:1;font-family:inherit}
 .upq-l{max-height:40vh;overflow:auto}
 .upi{padding:8px 12px;border-bottom:1px solid var(--bd);font-size:13px}
 .upi:last-child{border-bottom:none}
 .upi .nm{display:flex;gap:6px;align-items:center}
 .upi .nm .t{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .upi .st{color:var(--mu);font-size:11px;white-space:nowrap}
-.upi .bar{height:6px;background:var(--sf2);border-radius:4px;overflow:hidden;margin-top:5px}
+.upi .bar{height:4px;background:var(--sf2);border-radius:2px;overflow:hidden;margin-top:5px}
 .upi .bar>i{display:block;height:100%;width:0;background:var(--dl);transition:width .15s}
-.upi.err .bar>i{background:#ef4444}
-.upi .rt{background:none;border:1px solid var(--bd);color:var(--ac);border-radius:6px;font-size:11px;padding:1px 6px;cursor:pointer}
-.noscript-up{margin:8px 0;padding:10px;border:1px dashed var(--bd);border-radius:10px;color:var(--mu);font-size:13px}
+.upi.err .bar>i{background:var(--del)}
+.upi .rt{background:none;border:1px solid var(--bd);color:var(--ac);border-radius:4px;font-size:11px;padding:1px 6px;cursor:pointer;font-family:inherit}
 </style>""")
         sb.append("""<input id="upfile" type="file" multiple hidden>""")
         sb.append("""<input id="updir" type="file" hidden>""")
@@ -388,6 +402,10 @@ object FileUtils {
         sb.append("""<option value="overwrite"""").append(sel("overwrite")).append(""">Overwrite</option>""")
         sb.append("""<option value="reject"""").append(sel("reject")).append(""">Skip existing</option></select>""")
         sb.append("""<button class="upq-x" id="upq-x" title="Hide">✕</button></div><div class="upq-l" id="upq-l"></div></div>""")
+        // Rename dialog
+        sb.append("""<div class="ds-dlg" id="dlg-ren"><div class="ds-dlg-box"><div class="ds-dlg-hd" id="dlg-ren-ttl">Rename</div><div class="ds-dlg-bd"><input type="text" id="dlg-ren-inp" autocomplete="off" spellcheck="false" aria-label="New name"></div><div class="ds-dlg-ft"><button class="ds-dlg-cl" id="dlg-ren-cl">Cancel</button><button class="ds-dlg-ok" id="dlg-ren-ok">Rename</button></div></div></div>""")
+        // New folder dialog
+        sb.append("""<div class="ds-dlg" id="dlg-mkdir"><div class="ds-dlg-box"><div class="ds-dlg-hd">New Folder</div><div class="ds-dlg-bd"><input type="text" id="dlg-mkdir-inp" placeholder="Folder name" autocomplete="off" spellcheck="false" aria-label="Folder name"></div><div class="ds-dlg-ft"><button class="ds-dlg-cl" id="dlg-mkdir-cl">Cancel</button><button class="ds-dlg-ok" id="dlg-mkdir-ok">Create</button></div></div></div>""")
         // JS-off fallback: a classic multipart form posting into this folder.
         val dirParam = encodePath(urlPath)
         sb.append("""<noscript><form class="noscript-up" method="post" enctype="multipart/form-data" action="/api/upload?dir=""")
@@ -489,6 +507,79 @@ window.addEventListener('dragenter',function(e){if(e.dataTransfer&&Array.prototy
 window.addEventListener('dragover',function(e){e.preventDefault();});
 window.addEventListener('dragleave',function(){dc--;if(dc<=0){dc=0;dz.hidden=true;}});
 window.addEventListener('drop',function(e){e.preventDefault();dc=0;dz.hidden=true;if(e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files.length)addFiles(e.dataTransfer.files,false);});
+
+// ── File management: delete, rename, new folder ───────────────────────────
+function fmHeaders(){return{'X-Droidserve-CSRF':CFG.csrf};}
+function encPath(p){return p.split('/').filter(function(s){return s.length;}).map(encodeURIComponent).join('/');}
+
+// Overflow menu — position:fixed escapes overflow:hidden on the card
+function closeMenus(){document.querySelectorAll('.item-menu.open').forEach(function(x){x.classList.remove('open');});}
+document.addEventListener('click',function(e){
+var more=e.target.closest&&e.target.closest('.btn-more');
+if(more){
+e.stopPropagation();
+var m=more.nextElementSibling;
+if(m.classList.contains('open')){closeMenus();return;}
+closeMenus();
+var r=more.getBoundingClientRect();
+m.style.top=(r.bottom+2)+'px';m.style.right=(window.innerWidth-r.right)+'px';
+m.classList.add('open');
+return;}
+if(!e.target.closest('.item-menu'))closeMenus();
+});
+
+// Delete
+document.addEventListener('click',function(e){
+var b=e.target.closest&&e.target.closest('.btn-del');if(!b)return;
+var p=b.dataset.path,nm=b.closest('.item').dataset.name;
+if(!confirm('Delete "'+nm+'"? This cannot be undone.'))return;
+b.disabled=true;b.textContent='…';
+fetch('/api/files/'+encPath(p),{method:'DELETE',headers:fmHeaders(),credentials:'same-origin'})
+.then(function(r){if(!r.ok)throw 0;b.closest('.item').remove();})
+.catch(function(){b.disabled=false;b.textContent='🗑';alert('Delete failed.');});
+});
+
+// Rename dialog
+var renDlg=document.getElementById('dlg-ren'),renInp=document.getElementById('dlg-ren-inp'),renTtl=document.getElementById('dlg-ren-ttl');
+var renPath=null,renBtn=null;
+document.getElementById('dlg-ren-cl').onclick=function(){renDlg.classList.remove('on');};
+document.getElementById('dlg-ren-ok').onclick=function(){doRename();};
+renInp.addEventListener('keydown',function(e){if(e.key==='Enter')doRename();else if(e.key==='Escape')renDlg.classList.remove('on');});
+function doRename(){
+var nm=renInp.value.trim();if(!nm)return;
+document.getElementById('dlg-ren-ok').disabled=true;document.getElementById('dlg-ren-ok').textContent='…';
+fetch('/api/rename?path='+encodeURIComponent(renPath)+'&name='+encodeURIComponent(nm),{method:'PATCH',headers:fmHeaders(),credentials:'same-origin'})
+.then(function(r){return r.ok?r.json():Promise.reject(r.status);})
+.then(function(d){renDlg.classList.remove('on');if(renBtn){var item=renBtn.closest('.item');if(item){item.dataset.name=d.name;var nameEl=item.querySelector('.name');if(nameEl)nameEl.textContent=d.name;}}})
+.catch(function(){alert('Rename failed.');})
+.finally(function(){document.getElementById('dlg-ren-ok').disabled=false;document.getElementById('dlg-ren-ok').textContent='Rename';});
+}
+document.addEventListener('click',function(e){
+var b=e.target.closest&&e.target.closest('.btn-ren');if(!b)return;
+renPath=b.dataset.path;renBtn=b;
+renInp.value=b.dataset.name||'';
+renTtl.textContent='Rename: '+(b.dataset.name||'');
+renDlg.classList.add('on');
+setTimeout(function(){renInp.select();},50);
+});
+
+// New folder dialog
+var mkdirDlg=document.getElementById('dlg-mkdir'),mkdirInp=document.getElementById('dlg-mkdir-inp');
+document.getElementById('mkdirbtn').onclick=function(){mkdirInp.value='';mkdirDlg.classList.add('on');setTimeout(function(){mkdirInp.focus();},50);};
+document.getElementById('dlg-mkdir-cl').onclick=function(){mkdirDlg.classList.remove('on');};
+document.getElementById('dlg-mkdir-ok').onclick=function(){doMkdir();};
+mkdirInp.addEventListener('keydown',function(e){if(e.key==='Enter')doMkdir();else if(e.key==='Escape')mkdirDlg.classList.remove('on');});
+function doMkdir(){
+var nm=mkdirInp.value.trim();if(!nm)return;
+var okBtn=document.getElementById('dlg-mkdir-ok');okBtn.disabled=true;okBtn.textContent='…';
+fetch('/api/mkdir?path='+encodeURIComponent(CFG.dir)+'&name='+encodeURIComponent(nm),{method:'POST',headers:fmHeaders(),credentials:'same-origin'})
+.then(function(r){return r.ok?r.json():Promise.reject(r.status===409?'Already exists':'Create failed');})
+.then(function(){mkdirDlg.classList.remove('on');setTimeout(function(){location.reload();},300);})
+.catch(function(msg){alert(typeof msg==='string'?msg:'Create folder failed.');})
+.finally(function(){okBtn.disabled=false;okBtn.textContent='Create';});
+}
+// Close dialogs on backdrop click
+[renDlg,mkdirDlg].forEach(function(d){d.addEventListener('click',function(e){if(e.target===d)d.classList.remove('on');});});
 })();
 </script>""")
     }
@@ -659,73 +750,131 @@ window.addEventListener('drop',function(e){e.preventDefault();dc=0;dz.hidden=tru
 <html lang="en"><head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0f172a">
+<meta name="theme-color" content="#354A5E">
 <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20100%20100'%3E%3Ctext%20y='.9em'%20font-size='90'%3E📡%3C/text%3E%3C/svg%3E">
 <title>"""
 
     private val HTML_HEAD_2A = """</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
-:root{--bg:#0f172a;--sf:#1e293b;--sf2:#243449;--bd:#334155;--ac:#38bdf8;--tx:#e2e8f0;--mu:#7c8aa0;--gz:#0ea5e9;--dl:#10b981;--hv:#1e3a5f;--sh:0 1px 3px rgba(0,0,0,.3)}
-html[data-t=light]{--bg:#f1f5f9;--sf:#ffffff;--sf2:#f8fafc;--bd:#dbe2ea;--ac:#0284c7;--tx:#0f172a;--mu:#64748b;--gz:#0284c7;--dl:#059669;--hv:#e0f2fe;--sh:0 1px 3px rgba(0,0,0,.08)}
-body{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--tx);min-height:100vh;padding-bottom:env(safe-area-inset-bottom,0);transition:background .2s,color .2s}
-header{background:var(--sf);padding:12px 16px;border-bottom:1px solid var(--bd);position:sticky;top:0;z-index:100;box-shadow:var(--sh)}
-.hr{display:flex;align-items:center;gap:10px;margin-bottom:8px}
-h1{font-size:18px;color:var(--ac);font-weight:800;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.tgl{background:var(--sf2);border:1px solid var(--bd);color:var(--tx);border-radius:50%;width:34px;height:34px;font-size:16px;cursor:pointer;flex-shrink:0;display:flex;align-items:center;justify-content:center;transition:border-color .12s}
-.tgl:hover{border-color:var(--ac)}
-input[type=search]{width:100%;padding:10px 14px;border-radius:10px;border:1.5px solid var(--bd);background:var(--bg);color:var(--tx);font-size:15px;outline:none;transition:border-color .15s}
-input[type=search]:focus{border-color:var(--ac)}
-.crumb{font-size:12px;color:var(--mu);margin-top:8px;word-break:break-all;line-height:1.6}
-.crumb a{color:var(--ac);text-decoration:none}
-.crumb a:hover{text-decoration:underline}
-.crumb .sep{color:var(--bd);margin:0 5px}
-.crumb .cur{color:var(--tx);font-weight:600}
-main{padding:12px;max-width:1200px;margin:0 auto}
-/* TV overscan: many TVs crop screen edges — add breathing room on large viewports */
-@media (min-width:1000px){main{padding:24px 40px}header{padding:16px 40px}}
-.tb{display:flex;gap:6px;margin-bottom:10px;align-items:center;flex-wrap:wrap}
-.st{font-size:11px;color:var(--mu);flex:1;min-width:80px}
-.sb{background:var(--sf);border:1px solid var(--bd);color:var(--tx);border-radius:7px;padding:6px 12px;font-size:12px;cursor:pointer;text-decoration:none;transition:border-color .12s,color .12s,background .12s}
-.sb:hover,.sb.on{border-color:var(--ac);color:var(--ac)}
+/* ── Fiori Horizon tokens ─────────────────────────────────────────────────── */
+:root{
+  --shell:#354A5E;--bg:#1C2228;--sf:#262B32;--sf2:#1E262D;--bd:#33414F;
+  --ac:#0070F2;--tx:#FFFFFF;--mu:#8B919A;--gz:#0070F2;--dl:#30914C;
+  --hv:#223548;--sh:0 1px 4px rgba(0,0,0,.35);--radius:8px;
+  --del:#BB0000;--warn:#E76500}
+html[data-t=light]{
+  --bg:#F5F6F7;--sf:#FFFFFF;--sf2:#EDF1F4;--bd:#C2CACE;
+  --ac:#0070F2;--tx:#1D2D3E;--mu:#556B82;--gz:#0070F2;--dl:#188918;
+  --hv:#EBF5FE;--sh:0 1px 3px rgba(0,0,0,.12);
+  --del:#BB0000;--warn:#E76500}
+body{font-family:"72","72full",Arial,Helvetica,sans-serif;background:var(--bg);color:var(--tx);min-height:100vh;padding-bottom:env(safe-area-inset-bottom,0);transition:background .2s,color .2s}
+/* ── Fiori Shell Bar ──────────────────────────────────────────────────────── */
+header{background:var(--shell);padding:0 16px;border-bottom:none;position:sticky;top:0;z-index:100;box-shadow:0 2px 8px rgba(0,0,0,.3)}
+.hr{display:flex;align-items:center;gap:10px;min-height:44px}
+h1{font-size:16px;color:#FFFFFF;font-weight:700;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;letter-spacing:.01em}
+.tgl{background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.2);color:#FFFFFF;border-radius:4px;width:34px;height:34px;font-size:16px;cursor:pointer;flex-shrink:0;display:flex;align-items:center;justify-content:center;transition:background .12s}
+.tgl:hover{background:rgba(255,255,255,.22)}
+.shell-search{padding:6px 16px 10px;background:var(--shell)}
+input[type=search]{width:100%;padding:8px 12px;border-radius:4px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.12);color:#FFFFFF;font-size:14px;outline:none;transition:border-color .15s}
+input[type=search]::placeholder{color:rgba(255,255,255,.6)}
+input[type=search]:focus{border-color:#FFFFFF;background:rgba(255,255,255,.18)}
+.crumb{font-size:12px;color:rgba(255,255,255,.75);padding:0 16px 10px;word-break:break-all;line-height:1.6}
+.crumb a{color:#FFFFFF;text-decoration:none;opacity:.85}
+.crumb a:hover{opacity:1;text-decoration:underline}
+.crumb .sep{color:rgba(255,255,255,.4);margin:0 5px}
+.crumb .cur{color:#FFFFFF;font-weight:600;opacity:1}
+/* ── Page layout ──────────────────────────────────────────────────────────── */
+main{padding:12px;max-width:1280px;margin:0 auto}
+@media(min-width:1000px){main{padding:20px 40px}}
+/* ── Fiori Worklist toolbar ───────────────────────────────────────────────── */
+.tb{display:flex;gap:6px;margin-bottom:10px;align-items:center;padding:6px 0 4px;flex-wrap:nowrap;overflow-x:auto}
+.tb-gap{flex:1}
+.st{font-size:11px;color:var(--mu);white-space:nowrap;flex-shrink:0}
+/* Upload/action group */
+.tb-acts{display:flex;gap:4px;flex-shrink:0}
+/* Sort + view controls pinned right */
+.sort-sel{background:var(--sf);color:var(--tx);border:1px solid var(--bd);border-radius:4px;padding:5px 8px;font-size:12px;cursor:pointer;font-family:inherit;transition:border-color .12s;height:30px;outline:none;flex-shrink:0}
+.sort-sel:focus,.sort-sel:hover{border-color:var(--ac)}
+/* On narrow screens hide ZIP; upload labels shrink to icons */
+@media(max-width:540px){.sb.zipall{display:none}.sb.up span,.sb.mkdir span{display:none}}
+.sb{background:transparent;border:1px solid var(--bd);color:var(--ac);border-radius:4px;padding:5px 12px;font-size:12px;font-weight:500;cursor:pointer;text-decoration:none;transition:border-color .12s,background .12s}
+.sb:hover,.sb.on{border-color:var(--ac);background:var(--hv)}
 .sb.zipall{background:var(--gz);color:#fff;border-color:var(--gz);font-weight:600}
-.sb.zipall:hover{filter:brightness(1.12);color:#fff}
-.list{display:flex;flex-direction:column;gap:5px}
-.parent{margin-bottom:5px}
-.item{display:flex;align-items:stretch;background:var(--sf);border:1px solid var(--bd);border-radius:11px;overflow:hidden;transition:border-color .12s,background .12s,transform .08s;min-height:56px;box-shadow:var(--sh)}
+.sb.zipall:hover{filter:brightness(1.1);color:#fff}
+.sb.up{border-color:var(--dl);color:var(--dl)}
+.sb.up:hover{background:rgba(48,145,76,.1)}
+.sb.mkdir{border-color:var(--warn);color:var(--warn)}
+.sb.mkdir:hover{background:rgba(231,101,0,.1)}
+/* ── Fiori Standard List Item ─────────────────────────────────────────────── */
+.list{display:flex;flex-direction:column;gap:4px}
+.parent{margin-bottom:4px}
+.item{display:flex;align-items:stretch;background:var(--sf);border:1px solid var(--bd);border-radius:var(--radius);overflow:hidden;transition:border-color .12s,background .12s;min-height:52px;box-shadow:var(--sh)}
 .item:hover{border-color:var(--ac);background:var(--hv)}
-.item:active{transform:scale(.995)}
-/* TV / D-pad remote: strong visible focus ring so you can see the cursor position */
+.item:active{opacity:.92}
 a:focus-visible,button:focus-visible,input:focus-visible{outline:none}
-.item:focus-within,.sb:focus-visible,.tgl:focus-visible,.crumb a:focus-visible{border-color:var(--ac);background:var(--hv);box-shadow:0 0 0 3px var(--ac)}
-.item-main:focus-visible,.btn-zip:focus-visible,.btn-dl:focus-visible{box-shadow:inset 0 0 0 3px var(--ac)}
-.item-main{flex:1;min-width:0;display:flex;align-items:center;gap:12px;padding:10px 12px;text-decoration:none;color:var(--tx)}
-.icon{font-size:22px;min-width:26px;text-align:center;flex-shrink:0}
-.info{flex:1;min-width:0}
-.name{font-weight:500;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.3}
-.meta{font-size:11px;color:var(--mu);margin-top:2px}
-.btn-zip,.btn-dl,.btn-tv{flex-shrink:0;display:flex;align-items:center;justify-content:center;padding:0 14px;font-weight:700;text-decoration:none;border-left:1px solid var(--bd);white-space:nowrap;cursor:pointer;transition:filter .12s}
-.btn-zip{background:var(--gz);color:#fff;min-width:66px;font-size:12px}
-.btn-zip:hover{filter:brightness(1.15)}
-.btn-dl{background:var(--dl);color:#fff;min-width:48px;font-size:18px}
-.btn-dl:hover{filter:brightness(1.15)}
-.btn-tv{background:var(--sf2);color:var(--tx);min-width:48px;font-size:17px;border:none;border-left:1px solid var(--bd);cursor:pointer}
-.btn-tv:hover{filter:brightness(1.2);color:var(--ac)}
+.item:focus-within,.sb:focus-visible,.tgl:focus-visible,.crumb a:focus-visible{outline:2px solid var(--ac);outline-offset:1px}
+.item-main{flex:1;min-width:0;display:flex;align-items:center;gap:0;padding:0;text-decoration:none;color:var(--tx)}
+/* List-view thumbnail: compact strip on the left */
+.thumb-wrap{display:flex;align-items:center;justify-content:center;flex-shrink:0;width:60px;align-self:stretch;position:relative;overflow:hidden;background:var(--sf2)}
+.gthumb{width:100%;height:100%;object-fit:cover;display:block;position:absolute;inset:0}
+.icon{font-size:18px;flex-shrink:0;position:relative;z-index:1}
+.has-thumb .icon{display:none}
+.badge{position:absolute;right:4px;bottom:4px;background:rgba(0,0,0,.72);color:#fff;font-size:10px;padding:2px 5px;border-radius:4px;font-weight:700;pointer-events:none;z-index:2}
+/* Single-line info: name · size · date inline */
+.info{flex:1;min-width:0;padding:6px 10px;display:flex;align-items:center;gap:5px}
+.name{font-weight:600;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.4;color:var(--tx);flex:1;min-width:0}
+.meta{font-size:11px;color:var(--mu);white-space:nowrap;flex-shrink:0}
+.meta:not(:empty)::before{content:'·';margin-right:4px;color:var(--bd)}
+/* ── Contextual action buttons ────────────────────────────────────────────── */
+.item-actions{display:flex;align-items:stretch;flex-shrink:0;position:relative}
+/* ⋮ fades in on hover; always visible on touch devices */
+.btn-more{display:flex;align-items:center;justify-content:center;width:40px;border-left:1px solid var(--bd);background:transparent;cursor:pointer;font-size:18px;color:var(--mu);transition:opacity .15s,color .12s,background .12s;flex-shrink:0;opacity:0}
+.item:hover .btn-more,.item:focus-within .btn-more{opacity:1}
+@media(hover:none){.btn-more{opacity:1}}
+.btn-more:hover{color:var(--tx);background:var(--hv)}
+.item-menu{display:none;position:fixed;right:auto;top:auto;min-width:168px;background:var(--sf);border:1px solid var(--bd);border-radius:var(--radius);box-shadow:0 4px 20px rgba(0,0,0,.35);z-index:9999;overflow:hidden}
+.item-menu.open{display:flex;flex-direction:column;animation:menuIn .12s ease-out}
+@keyframes menuIn{from{opacity:0;transform:scale(.97) translateY(-4px)}to{opacity:1;transform:none}}
+.imenu-item{display:flex;align-items:center;gap:8px;padding:10px 14px;font-size:13px;cursor:pointer;text-decoration:none;color:var(--tx);background:transparent;border:none;text-align:left;white-space:nowrap;transition:background .12s;font-family:inherit;width:100%}
+.imenu-item:hover{background:var(--hv)}
+.imenu-item.btn-del{color:var(--del)}
+.imenu-item.btn-dl{color:#fff;background:var(--dl)}
+.imenu-item.btn-dl:hover{filter:brightness(1.1)}
 .btn-tv.ok{background:var(--dl);color:#fff}
-.btn-tv.err{background:#ef4444;color:#fff}
+.btn-tv.err{background:var(--del);color:#fff}
+/* ── Empty/footer ─────────────────────────────────────────────────────────── */
 .empty{text-align:center;color:var(--mu);padding:60px 20px;font-size:14px}
-.info-foot{margin-top:16px;padding:14px;border:1px solid var(--bd);border-radius:11px;background:var(--sf);font-size:11px;color:var(--mu);line-height:1.7;word-break:break-all;box-shadow:var(--sh)}
-.info-h{color:var(--ac);font-weight:700;margin-bottom:6px;font-size:12px}
-/* Android-TV / D-pad: no mouse, so hide the pointer entirely for a clean 10-foot UI */
+.info-foot{margin-top:16px;padding:0;border:1px solid var(--bd);border-radius:var(--radius);background:var(--sf);font-size:11px;color:var(--mu);line-height:1.7;word-break:break-all;overflow:hidden}
+.info-foot[open]{padding-bottom:10px}
+.info-h{display:block;padding:10px 14px;color:var(--mu);font-weight:600;font-size:12px;cursor:pointer;list-style:none;user-select:none}
+.info-h::-webkit-details-marker{display:none}
+.info-h:hover{color:var(--tx)}
+.info-foot[open] .info-h{border-bottom:1px solid var(--bd);color:var(--ac)}
+.info-foot>:not(summary){padding:8px 14px 0}
+/* ── Fiori Dialog (rename / new folder) ──────────────────────────────────── */
+.ds-dlg{position:fixed;inset:0;z-index:2000;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,.55);backdrop-filter:blur(2px)}
+.ds-dlg.on{display:flex}
+.ds-dlg-box{background:var(--sf);border:1px solid var(--bd);border-radius:var(--radius);box-shadow:0 8px 32px rgba(0,0,0,.4);width:min(400px,94vw);overflow:hidden}
+.ds-dlg-hd{padding:14px 16px;border-bottom:1px solid var(--bd);font-weight:600;font-size:15px;color:var(--tx)}
+.ds-dlg-bd{padding:16px}
+.ds-dlg-bd input{width:100%;padding:9px 12px;border:1px solid var(--bd);border-radius:4px;background:var(--bg);color:var(--tx);font-size:14px;outline:none;font-family:inherit}
+.ds-dlg-bd input:focus{border-color:var(--ac)}
+.ds-dlg-ft{display:flex;justify-content:flex-end;gap:8px;padding:12px 16px;border-top:1px solid var(--bd)}
+.ds-dlg-ok{background:var(--ac);color:#fff;border:none;border-radius:4px;padding:8px 20px;font-size:13px;font-weight:600;cursor:pointer;font-family:inherit}
+.ds-dlg-ok:hover{filter:brightness(1.1)}
+.ds-dlg-cl{background:transparent;color:var(--ac);border:1px solid var(--bd);border-radius:4px;padding:8px 16px;font-size:13px;cursor:pointer;font-family:inherit}
+.ds-dlg-cl:hover{border-color:var(--ac)}
+/* TV / D-pad */
 body.tv,body.tv *{cursor:none!important}
 ::-webkit-scrollbar{width:6px}::-webkit-scrollbar-track{background:var(--bg)}::-webkit-scrollbar-thumb{background:var(--bd);border-radius:3px}
 /* ── In-browser media player overlay ─────────────────────────────────────── */
 .pl-ov{position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,.86);display:none;flex-direction:column;align-items:center;justify-content:center;padding:16px;backdrop-filter:blur(4px)}
 .pl-ov.on{display:flex}
-.pl-box{background:var(--sf);border:1px solid var(--bd);border-radius:14px;box-shadow:0 10px 40px rgba(0,0,0,.5);width:min(960px,96vw);max-height:94vh;display:flex;flex-direction:column;overflow:hidden}
+.pl-box{background:var(--sf);border:1px solid var(--bd);border-radius:var(--radius);box-shadow:0 10px 40px rgba(0,0,0,.5);width:min(960px,96vw);max-height:94vh;display:flex;flex-direction:column;overflow:hidden}
 .pl-hd{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--bd)}
 .pl-ttl{flex:1;min-width:0;font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--tx)}
-.pl-x{background:var(--sf2);border:1px solid var(--bd);color:var(--tx);border-radius:8px;width:34px;height:34px;font-size:16px;cursor:pointer;flex-shrink:0}
+.pl-x{background:var(--sf2);border:1px solid var(--bd);color:var(--tx);border-radius:4px;width:34px;height:34px;font-size:16px;cursor:pointer;flex-shrink:0}
 .pl-x:hover{border-color:var(--ac);color:var(--ac)}
 .pl-stage{background:#000;display:flex;align-items:center;justify-content:center;min-height:200px;position:relative}
 .pl-stage video{width:100%;max-height:70vh;display:block;background:#000}
@@ -735,109 +884,115 @@ body.tv,body.tv *{cursor:none!important}
 .pl-fallback .big{font-size:40px}
 .pl-fallback .msg{font-size:14px;color:var(--mu);max-width:440px;line-height:1.5}
 .pl-actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
-.pl-btn{background:var(--gz);color:#fff;border:none;border-radius:9px;padding:11px 18px;font-size:14px;font-weight:600;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:7px;transition:filter .12s}
-.pl-btn:hover{filter:brightness(1.13)}
+.pl-btn{background:var(--gz);color:#fff;border:none;border-radius:4px;padding:10px 18px;font-size:14px;font-weight:600;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:7px;transition:filter .12s;font-family:inherit}
+.pl-btn:hover{filter:brightness(1.1)}
 .pl-btn.alt{background:var(--sf2);color:var(--tx);border:1px solid var(--bd)}
 .pl-btn.alt:hover{border-color:var(--ac);color:var(--ac);filter:none}
 .pl-ft{display:flex;align-items:center;gap:8px;padding:10px 14px;border-top:1px solid var(--bd);flex-wrap:wrap}
-.pl-nav{background:var(--sf2);border:1px solid var(--bd);color:var(--tx);border-radius:8px;padding:8px 14px;font-size:13px;cursor:pointer;transition:border-color .12s}
+.pl-nav{background:var(--sf2);border:1px solid var(--bd);color:var(--tx);border-radius:4px;padding:8px 14px;font-size:13px;cursor:pointer;transition:border-color .12s;font-family:inherit}
 .pl-nav:hover:not(:disabled){border-color:var(--ac);color:var(--ac)}
 .pl-nav:disabled{opacity:.4;cursor:default}
 .pl-ext{margin-left:auto;font-size:12px;color:var(--mu);display:inline-flex;gap:8px;align-items:center;flex-wrap:wrap}
-.pl-ext a{color:var(--ac);text-decoration:none;border:1px solid var(--bd);border-radius:7px;padding:6px 10px}
+.pl-ext a{color:var(--ac);text-decoration:none;border:1px solid var(--bd);border-radius:4px;padding:5px 10px}
 .pl-ext a:hover{border-color:var(--ac)}
-/* ── Thumbnail slot (neutral in list mode; the hero image area in grid mode) ── */
-.thumb-wrap{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
-/* ── Grid / gallery view ─────────────────────────────────────────────────── */
-.list.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px}
-@media(min-width:1000px){.list.grid{grid-template-columns:repeat(auto-fill,minmax(184px,1fr));gap:16px}}
+/* ── Grid view ────────────────────────────────────────────────────────────── */
+.list.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:10px}
+@media(min-width:1000px){.list.grid{grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:14px}}
 .list.grid .item{flex-direction:column;align-items:stretch;min-height:0}
-.list.grid .item-main{flex-direction:column;align-items:stretch;gap:0;padding:0}
-.list.grid .thumb-wrap{width:100%;aspect-ratio:16/10;position:relative;background:var(--sf2);overflow:hidden}
-.list.grid .gthumb{width:100%;height:100%;object-fit:cover;display:block}
-.list.grid .icon{font-size:42px;min-width:0}
-.list.grid .has-thumb .icon{display:none}
-.list.grid .info{padding:9px 11px;min-width:0}
-.list.grid .name{white-space:normal;max-height:2.6em;overflow:hidden}
-.list.grid .badge{position:absolute;right:6px;bottom:6px;background:rgba(0,0,0,.72);color:#fff;font-size:11px;padding:2px 6px;border-radius:5px;font-weight:700}
-.list.grid .item[data-play="v"] .thumb-wrap::after{content:"\25B6";position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:30px;color:#fff;background:rgba(0,0,0,.30);text-shadow:0 2px 10px rgba(0,0,0,.85);pointer-events:none;opacity:.92;transition:opacity .12s,background .12s}
-.list.grid .item[data-play="v"]:hover .thumb-wrap::after{opacity:1;background:rgba(0,0,0,.12)}
-.list.grid .btn-zip,.list.grid .btn-dl,.list.grid .btn-tv{border-left:none;border-top:1px solid var(--bd);padding:8px}
-/* ── Image lightbox ───────────────────────────────────────────────────────── */
+.list.grid .item-main{flex-direction:column;align-items:stretch}
+.list.grid .thumb-wrap{width:100%;aspect-ratio:16/9;align-self:auto;border-radius:0}
+.list.grid .icon{font-size:38px;min-width:0}
+.list.grid .info{padding:8px 10px;flex-direction:column;align-items:flex-start;gap:2px}
+.list.grid .name{font-weight:700;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:1.35;font-size:13px;flex:none}
+.list.grid .meta::before{display:none}
+.list.grid .meta{font-size:11px}
+.list.grid .item[data-play="v"] .thumb-wrap::after{content:"\25B6";position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:28px;color:#fff;background:rgba(0,0,0,.28);pointer-events:none;opacity:.9;z-index:1}
+.list.grid .item[data-play="v"]:hover .thumb-wrap::after{opacity:1;background:rgba(0,0,0,.1)}
+/* Grid: hide ⋮ trigger, expand menu items as a horizontal toolbar */
+.list.grid .item-actions{border-top:1px solid var(--bd);flex-direction:row}
+.list.grid .btn-more{display:none}
+.list.grid .item-menu{position:static;display:flex!important;flex-direction:row;border:none;border-radius:0;box-shadow:none;background:transparent;min-width:0;overflow:visible;padding:0;width:100%}
+.list.grid .item-menu .imenu-item{flex:1;flex-direction:column;gap:0;padding:7px 2px;font-size:16px;border-left:1px solid var(--bd);justify-content:center;min-width:0;text-align:center}
+.list.grid .item-menu .imenu-item:first-child{border-left:none}
+.list.grid .item-menu .imenu-item .itxt{display:none}
+/* ── Lightbox ─────────────────────────────────────────────────────────────── */
 .lb-ov{position:fixed;inset:0;z-index:1100;background:rgba(0,0,0,.94);display:none;align-items:center;justify-content:center}
 .lb-ov.on{display:flex}
 .lb-img{max-width:94vw;max-height:84vh;object-fit:contain;transition:transform .15s;cursor:zoom-in;touch-action:none}
 .lb-img.zoom{cursor:zoom-out}
 .lb-top{position:absolute;top:0;left:0;right:0;display:flex;align-items:center;gap:10px;padding:12px 16px;background:linear-gradient(rgba(0,0,0,.6),transparent)}
 .lb-ttl{flex:1;min-width:0;color:#fff;font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.lb-x{background:rgba(255,255,255,.14);border:none;color:#fff;border-radius:8px;width:38px;height:38px;font-size:18px;cursor:pointer}
+.lb-x{background:rgba(255,255,255,.14);border:none;color:#fff;border-radius:4px;width:38px;height:38px;font-size:18px;cursor:pointer}
 .lb-x:hover,.lb-x:focus-visible{background:rgba(255,255,255,.28);outline:none}
-.lb-nav{position:absolute;top:50%;transform:translateY(-50%);background:rgba(255,255,255,.12);border:none;color:#fff;width:52px;height:74px;font-size:34px;cursor:pointer;border-radius:10px}
+.lb-nav{position:absolute;top:50%;transform:translateY(-50%);background:rgba(255,255,255,.12);border:none;color:#fff;width:50px;height:72px;font-size:32px;cursor:pointer;border-radius:4px}
 .lb-nav:hover,.lb-nav:focus-visible{background:rgba(255,255,255,.26);outline:none}
-.lb-prev{left:14px}.lb-next{right:14px}
+.lb-prev{left:12px}.lb-next{right:12px}
 .lb-info{position:absolute;left:0;right:0;bottom:58px;text-align:center;color:#cbd5e1;font-size:12px;padding:0 16px;text-shadow:0 1px 3px #000}
 .lb-actions{position:absolute;bottom:14px;left:0;right:0;display:flex;gap:10px;justify-content:center}
-.lb-btn{background:rgba(255,255,255,.14);border:none;color:#fff;border-radius:9px;padding:9px 16px;font-size:13px;font-weight:600;cursor:pointer}
+.lb-btn{background:rgba(255,255,255,.14);border:none;color:#fff;border-radius:4px;padding:9px 16px;font-size:13px;font-weight:600;cursor:pointer;font-family:inherit}
 .lb-btn:hover,.lb-btn:focus-visible{background:rgba(255,255,255,.28);outline:none}
 /* ── Music library overlay ────────────────────────────────────────────────── */
 .mu-ov{position:fixed;inset:0;z-index:1050;background:var(--bg);display:none;flex-direction:column}
 .mu-ov.on{display:flex}
-.mu-hd{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--bd);background:var(--sf)}
-.mu-ttl{font-size:16px;font-weight:800;color:var(--ac);white-space:nowrap}
-.mu-hd input{flex:1;min-width:0;padding:8px 12px;border-radius:9px;border:1.5px solid var(--bd);background:var(--bg);color:var(--tx);font-size:14px;outline:none}
-.mu-hd input:focus{border-color:var(--ac)}
-.mu-body{flex:1;overflow:auto;padding:16px;max-width:1200px;margin:0 auto;width:100%}
-.mu-albums{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:14px}
-.mu-card{background:var(--sf);border:1px solid var(--bd);border-radius:12px;overflow:hidden;cursor:pointer;transition:border-color .12s}
+.mu-hd{display:flex;align-items:center;gap:10px;padding:0 16px;min-height:44px;border-bottom:1px solid var(--bd);background:var(--shell)}
+.mu-ttl{font-size:15px;font-weight:700;color:#FFFFFF;white-space:nowrap}
+.mu-hd input{flex:1;min-width:0;padding:7px 12px;border-radius:4px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.12);color:#FFFFFF;font-size:14px;outline:none}
+.mu-hd input::placeholder{color:rgba(255,255,255,.6)}
+.mu-hd input:focus{border-color:#FFFFFF}
+.mu-body{flex:1;overflow:auto;padding:16px;max-width:1280px;margin:0 auto;width:100%}
+.mu-albums{display:grid;grid-template-columns:repeat(auto-fill,minmax(148px,1fr));gap:12px}
+.mu-card{background:var(--sf);border:1px solid var(--bd);border-radius:var(--radius);overflow:hidden;cursor:pointer;transition:border-color .12s}
 .mu-card:hover,.mu-card:focus-visible{border-color:var(--ac);box-shadow:0 0 0 2px var(--ac);outline:none}
 .mu-cov{width:100%;aspect-ratio:1;object-fit:cover;background:var(--sf2);display:block}
 .mu-cap{padding:8px 10px}
 .mu-nm{font-size:13px;font-weight:600;color:var(--tx);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mu-ct{font-size:11px;color:var(--mu)}
 .mu-back{display:inline-block;color:var(--ac);cursor:pointer;margin-bottom:12px;font-size:14px}
-.mu-song{display:flex;align-items:center;gap:10px;padding:11px 12px;border:1px solid var(--bd);border-radius:10px;background:var(--sf);margin-bottom:6px;cursor:pointer;transition:border-color .12s}
+.mu-song{display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--bd);border-radius:var(--radius);background:var(--sf);margin-bottom:5px;cursor:pointer;transition:border-color .12s}
 .mu-song:hover,.mu-song:focus-visible{border-color:var(--ac);background:var(--hv);outline:none}
 .mu-song.playing{border-color:var(--ac);color:var(--ac);font-weight:600}
 .mu-bar{display:flex;align-items:center;gap:10px;padding:10px 16px;border-top:1px solid var(--bd);background:var(--sf)}
 .mu-now{font-size:13px;color:var(--tx);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:26vw}
 .mu-bar audio{flex:1;min-width:0;height:36px}
-.mu-nav{background:var(--sf2);border:1px solid var(--bd);color:var(--tx);border-radius:8px;width:38px;height:38px;font-size:18px;cursor:pointer;flex-shrink:0}
+.mu-nav{background:var(--sf2);border:1px solid var(--bd);color:var(--tx);border-radius:4px;width:38px;height:38px;font-size:18px;cursor:pointer;flex-shrink:0;font-family:inherit}
 .mu-nav:hover{border-color:var(--ac);color:var(--ac)}
 /* ── Streaming links tab ──────────────────────────────────────────────────── */
 .lk-hd .sb{flex-shrink:0}
 .lk-top{display:flex;align-items:center;gap:10px;margin-bottom:12px}
 .lk-top .c{flex:1;color:var(--mu);font-size:12px}
-.lk-row{display:flex;align-items:center;gap:12px;padding:11px 12px;border:1px solid var(--bd);border-radius:10px;background:var(--sf);margin-bottom:6px}
+.lk-row{display:flex;align-items:center;gap:12px;padding:10px 12px;border:1px solid var(--bd);border-radius:var(--radius);background:var(--sf);margin-bottom:5px}
 .lk-row .lk-i{font-size:20px;flex-shrink:0}
 .lk-row .lk-m{flex:1;min-width:0}
 .lk-row .lk-nm{font-size:14px;color:var(--tx);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .lk-row .lk-u{font-size:11px;color:var(--mu);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.lk-del{background:var(--sf2);border:1px solid var(--bd);color:var(--tx);border-radius:7px;width:34px;height:34px;font-size:14px;cursor:pointer;flex-shrink:0}
-.lk-del:hover{border-color:#ef4444;color:#ef4444}
+.lk-del{background:var(--sf2);border:1px solid var(--bd);color:var(--tx);border-radius:4px;width:34px;height:34px;font-size:14px;cursor:pointer;flex-shrink:0;font-family:inherit}
+.lk-del:hover{border-color:var(--del);color:var(--del)}
 .lk-empty{color:var(--mu);text-align:center;padding:40px 16px;font-size:14px;line-height:1.5}
 .lk-import{padding:10px 14px 14px;border-top:1px solid var(--bd);background:var(--sf);flex-shrink:0}
-.lk-import-ttl{font-size:11px;color:var(--mu);margin-bottom:6px;text-transform:uppercase;letter-spacing:.04em}
+.lk-import-ttl{font-size:11px;color:var(--mu);margin-bottom:6px;text-transform:uppercase;letter-spacing:.06em}
 .lk-import-row{display:flex;gap:7px}
-.lk-import-row input[type=url]{flex:1;min-width:0;padding:7px 10px;border:1px solid var(--bd);border-radius:8px;background:var(--bg);color:var(--tx);font-size:13px}
+.lk-import-row input[type=url]{flex:1;min-width:0;padding:7px 10px;border:1px solid var(--bd);border-radius:4px;background:var(--bg);color:var(--tx);font-size:13px;font-family:inherit}
 .lk-import-row input:focus{outline:none;border-color:var(--ac)}
 .lk-import-file{display:block;font-size:12px;color:var(--mu);cursor:pointer;margin-top:7px}
 .lk-import-file:hover{color:var(--tx)}
 .lk-iinfo{margin-top:8px;font-size:13px}
-.lk-icard{padding:9px 11px;border:1px solid var(--bd);border-radius:8px;background:var(--sf2)}
+.lk-icard{padding:9px 11px;border:1px solid var(--bd);border-radius:var(--radius);background:var(--sf2)}
 .lk-icard .lk-isample{font-size:11px;color:var(--mu);margin-top:3px}
 .lk-icard .lk-ibtns{display:flex;gap:7px;margin-top:8px}
 .lk-row .lk-unresolved{font-size:14px;margin-right:2px;opacity:.85}
-.lk-grp{display:flex;align-items:center;gap:12px;padding:11px 12px;border:1px solid var(--bd);border-radius:10px;background:var(--sf2);margin-bottom:6px;cursor:pointer}
+.lk-grp{display:flex;align-items:center;gap:12px;padding:10px 12px;border:1px solid var(--bd);border-radius:var(--radius);background:var(--sf2);margin-bottom:5px;cursor:pointer}
 .lk-grp .lk-i{font-size:20px;flex-shrink:0}.lk-grp .lk-nm{flex:1;min-width:0;font-size:14px;color:var(--tx);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .lk-grp .lk-ct{font-size:11px;color:var(--mu);flex-shrink:0}
-.lk-gbody{margin:0 0 6px 16px}
+.lk-gbody{margin:0 0 5px 16px}
+/* ── Upload panel (inherits upload script styles) ────────────────────────── */
+.noscript-up{margin:8px 0;padding:10px;border:1px dashed var(--bd);border-radius:var(--radius);color:var(--mu);font-size:13px}
 </style></head>
 <body>
 <header>
 <div class="hr"><h1>📡 """
 
     private val HTML_HEAD_2B = """</h1><button class="tgl" id="lkbtn" title="Streaming links" aria-label="Streaming links">🔗</button><button class="tgl" id="mubtn" title="Music" aria-label="Music">🎵</button><button class="tgl" id="tg" title="Toggle theme" aria-label="Toggle theme">🌙</button></div>
-<input type="search" id="q" placeholder="Filter files in this folder…" aria-label="Filter files in this folder" autocomplete="off" autocorrect="off" spellcheck="false">
+<div class="shell-search"><input type="search" id="q" placeholder="Filter files…" aria-label="Filter files in this folder" autocomplete="off" autocorrect="off" spellcheck="false"></div>
 <nav class="crumb">"""
 
     private val HTML_HEAD_3 = """</nav>
@@ -1076,18 +1231,19 @@ setTimeout(function(){b.classList.remove('ok','err');b.textContent='📺';b.disa
 .catch(function(){b.classList.add('err');b.textContent='⚠️';
 setTimeout(function(){b.classList.remove('err');b.textContent='📺';b.disabled=false;},1500);});
 });});
-document.querySelectorAll('.sb[data-s]').forEach(function(b){
-b.addEventListener('click',function(){
-document.querySelectorAll('.sb[data-s]').forEach(function(x){x.classList.remove('on');});b.classList.add('on');
-var m=b.dataset.s,arr;
-// Folders always stay grouped before files; the chosen order applies within each group.
 function grp(e){return e.classList.contains('dir')?0:1;}
+function applySort(m){var arr;
 if(m==='d')arr=orig.slice();
 else if(m==='n')arr=all.slice().sort(function(a,b){return grp(a)-grp(b)||a.dataset.name.localeCompare(b.dataset.name,undefined,{sensitivity:'base'});});
 else if(m==='t')arr=all.slice().sort(function(a,b){return grp(a)-grp(b)||Number(b.dataset.date||0)-Number(a.dataset.date||0);});
 else arr=all.slice().sort(function(a,b){return grp(a)-grp(b)||Number(b.dataset.size||0)-Number(a.dataset.size||0);});
-arr.forEach(function(e){ls.appendChild(e);});
-});});
+arr.forEach(function(e){ls.appendChild(e);});}
+var sortSel=document.getElementById('sortsel');
+if(sortSel){
+var savedSort=localStorage.getItem('ds-sort')||'t';
+sortSel.value=savedSort;applySort(savedSort);
+sortSel.addEventListener('change',function(){localStorage.setItem('ds-sort',sortSel.value);applySort(sortSel.value);});
+}
 
 // ── Grid / gallery view + lazy thumbnails + media badges ──────────────────
 (function(){
@@ -1108,13 +1264,13 @@ if(b){var sp=document.createElement('span');sp.className='badge';sp.textContent=
 }).catch(function(){});
 }
 function applyView(v){
-if(v==='grid'){ls.classList.add('grid');tg.textContent='☰ List';
-if(!obs)obs=new IntersectionObserver(function(es,o){es.forEach(function(en){if(en.isIntersecting){o.unobserve(en.target);loadThumb(en.target);}});},{rootMargin:'300px'});
+if(!obs)obs=new IntersectionObserver(function(es,o){es.forEach(function(en){if(en.isIntersecting){o.unobserve(en.target);loadThumb(en.target);}});},{rootMargin:'400px'});
+if(v==='grid'){ls.classList.add('grid');tg.textContent='☰ List';}
+else{ls.classList.remove('grid');tg.textContent='⊞ Grid';}
 all.forEach(function(it){if(it.dataset.thumb)obs.observe(it);});
-}else{ls.classList.remove('grid');tg.textContent='⊞ Grid';}
 }
 tg.addEventListener('click',function(){var v=ls.classList.contains('grid')?'list':'grid';localStorage.setItem('ds-view',v);applyView(v);});
-applyView(localStorage.getItem('ds-view')||'grid');
+applyView(localStorage.getItem('ds-view')||'list');
 })();
 
 // ── TV / D-pad remote navigation ─────────────────────────────────────────

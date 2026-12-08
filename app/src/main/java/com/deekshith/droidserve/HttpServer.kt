@@ -99,7 +99,9 @@ data class ServerOptions(
     // ── Uploads (browser → phone). The server is read-only unless this is on. ──
     val allowUploads: Boolean = false,          // master gate; off = write routes 404 and UI hides the affordance
     val maxUploadBytes: Long = 0L,              // 0 = unbounded; else per-file cap (declared length rejected early)
-    val overwritePolicy: OverwritePolicy = OverwritePolicy.SUFFIX
+    val overwritePolicy: OverwritePolicy = OverwritePolicy.SUFFIX,
+    // Glob patterns for entries to hide in listings regardless of showHidden (e.g. ".DS_Store", "Thumbs.db").
+    val hiddenPatterns: List<String> = emptyList()
 )
 
 // ============================================================================
@@ -189,6 +191,23 @@ class HttpServer(
     private val thumbGen: ThumbGen = AndroidThumbGen(context)
     private val thumbSem = Semaphore(3)                              // cap concurrent native decoders
     private val thumbLocks = ConcurrentHashMap<String, Any>()       // de-dup identical in-flight renders
+
+    // Pre-compiled glob matchers for hiddenPatterns — computed once at server start.
+    private val hiddenMatchers: List<Regex> = options.hiddenPatterns.mapNotNull { pat ->
+        runCatching { globToRegex(pat) }.getOrNull()
+    }
+
+    private fun globToRegex(glob: String): Regex {
+        val sb = StringBuilder("^")
+        for (c in glob) when (c) {
+            '*'  -> sb.append(".*")
+            '?'  -> sb.append('.')
+            '.'  -> sb.append("\\.")
+            else -> sb.append(Regex.escape(c.toString()))
+        }
+        sb.append("$")
+        return Regex(sb.toString(), RegexOption.IGNORE_CASE)
+    }
     // Bounded LRU (access-order) so hot files stay cached and eviction is graceful — no 512-entry
     // cliff where a single overflow wipes the whole cache.
     private val metaCache = Collections.synchronizedMap(
@@ -287,6 +306,82 @@ class HttpServer(
                 cors(it); it.addHeader("Access-Control-Max-Age", "86400")
                 if (options.allowUploads) tusDiscovery(it)
             }
+
+        val earlyPath = session.uri.trimStart('/')
+
+        // Health probe — no auth, not counted as activity; lets TV scanner distinguish alive vs healthy
+        if (earlyPath == "api/health")
+            return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", """{"ok":true}""")
+                .also { cors(it); it.addHeader("Cache-Control", "no-store") }
+
+        // ── File management: delete / mkdir / rename ─────────────────────────
+        // Gated behind allowUploads (server is read-only without it) + auth + CSRF.
+        if (method == Method.DELETE && earlyPath.startsWith("api/files/")) {
+            if (!options.allowUploads) return errJson(Response.Status.NOT_FOUND, "Not found")
+            if (!checkAuth(session)) return unauthorized()
+            if (!csrfOk(session)) return errJson(Response.Status.FORBIDDEN, "CSRF/Origin check failed")
+            ServerStateHolder.incrementRequests()
+            val rel = earlyPath.removePrefix("api/files/")
+            if (rel.any { it < ' ' } || rel.split('/').any { it == ".." })
+                return errJson(Response.Status.FORBIDDEN, "Forbidden")
+            val entry = resolveFast(rel) ?: return errJson(Response.Status.NOT_FOUND, "Not found")
+            return try {
+                DocumentsContract.deleteDocument(context.contentResolver, entry.uri)
+                DirectoryCache.clear()
+                jsonResponse("""{"ok":true}""")
+            } catch (e: Exception) {
+                Log.e(TAG, "delete failed: ${e.message}")
+                errJson(Response.Status.INTERNAL_ERROR, "Delete failed")
+            }
+        }
+
+        if (method == Method.POST && earlyPath == "api/mkdir") {
+            if (!options.allowUploads) return errJson(Response.Status.NOT_FOUND, "Not found")
+            if (!checkAuth(session)) return unauthorized()
+            if (!csrfOk(session)) return errJson(Response.Status.FORBIDDEN, "CSRF/Origin check failed")
+            ServerStateHolder.incrementRequests()
+            val parentRel = session.parameters["path"]?.firstOrNull().orEmpty().trimStart('/')
+            val name = UploadLogic.sanitizeFilename(session.parameters["name"]?.firstOrNull().orEmpty())
+                ?: return errJson(Response.Status.BAD_REQUEST, "Invalid folder name")
+            val parentDocId = if (parentRel.isEmpty()) rootDocId
+                else (resolveFast(parentRel)?.takeIf { it.isDirectory }?.docId
+                    ?: return errJson(Response.Status.NOT_FOUND, "Parent not found"))
+            if (listFast(parentDocId).any { it.name == name })
+                return errJson(Response.Status.CONFLICT, "Already exists")
+            val parentUri = DocumentsContract.buildDocumentUriUsingTree(rootUri, parentDocId)
+            return try {
+                val created = DocumentsContract.createDocument(
+                    context.contentResolver, parentUri,
+                    DocumentsContract.Document.MIME_TYPE_DIR, name
+                )
+                DirectoryCache.invalidate(parentDocId)
+                if (created != null) jsonResponse("""{"ok":true,"name":"${ApiJson.escape(name)}"}""")
+                else errJson(Response.Status.INTERNAL_ERROR, "Could not create folder")
+            } catch (e: Exception) {
+                Log.e(TAG, "mkdir failed: ${e.message}")
+                errJson(Response.Status.INTERNAL_ERROR, "Create folder failed")
+            }
+        }
+
+        if (method == Method.PATCH && earlyPath == "api/rename") {
+            if (!options.allowUploads) return errJson(Response.Status.NOT_FOUND, "Not found")
+            if (!checkAuth(session)) return unauthorized()
+            if (!csrfOk(session)) return errJson(Response.Status.FORBIDDEN, "CSRF/Origin check failed")
+            ServerStateHolder.incrementRequests()
+            val rel = session.parameters["path"]?.firstOrNull()?.trimStart('/').orEmpty()
+            val newName = UploadLogic.sanitizeFilename(session.parameters["name"]?.firstOrNull().orEmpty())
+                ?: return errJson(Response.Status.BAD_REQUEST, "Invalid name")
+            val entry = resolveFast(rel) ?: return errJson(Response.Status.NOT_FOUND, "Not found")
+            return try {
+                val renamed = DocumentsContract.renameDocument(context.contentResolver, entry.uri, newName)
+                DirectoryCache.clear()
+                if (renamed != null) jsonResponse("""{"ok":true,"name":"${ApiJson.escape(newName)}"}""")
+                else errJson(Response.Status.INTERNAL_ERROR, "Provider does not support rename")
+            } catch (e: Exception) {
+                Log.e(TAG, "rename failed: ${e.message}")
+                errJson(Response.Status.INTERNAL_ERROR, "Rename failed")
+            }
+        }
 
         // ── Uploads (browser → phone): the only mutating routes (PUT/POST/PATCH/HEAD/DELETE on
         // /api/upload*). Handled here, before the GET/HEAD guard below which would otherwise 405
@@ -565,6 +660,7 @@ class HttpServer(
             }
         }
 
+        val isHash = params["hash"]?.firstOrNull()?.lowercase() == "sha256"
         val isZip  = options.allowZip && params["zip"]?.firstOrNull() == "1"
         // Forced-download (?dl=1) is honoured only when downloads are enabled. With the option
         // off the server is preview/stream-only: the ⬇ button is hidden in the UI and a manual
@@ -602,6 +698,7 @@ class HttpServer(
                 resolved.isDirectory && method == Method.HEAD -> dirHeadResponse()
                 resolved.isDirectory && isZip                 -> zipResponse(listFast(resolved.docId), resolved.name)
                 resolved.isDirectory                          -> htmlResponse(listFast(resolved.docId), path, resolved.name)
+                isHash && !resolved.isDirectory              -> hashResponse(resolved)
                 isM3u                                         -> m3uResponse(resolved, path)
                 isVtt                                         -> vttResponse(resolved)
                 else                                          -> fileResponse(resolved, session, isDl)
@@ -651,6 +748,7 @@ class HttpServer(
                     if (!options.showHidden && FileUtils.isHiddenOrSystem(name)) continue
                     // In-progress / orphaned upload scratch files are hidden (shown with hidden files).
                     if (!options.showHidden && name.endsWith(UploadLogic.PART_SUFFIX)) continue
+                    if (hiddenMatchers.isNotEmpty() && hiddenMatchers.any { it.matches(name) }) continue
                     val docId    = c.getString(idIdx) ?: continue
                     // Guard mimeIdx like the other optional columns — getString(-1) would throw
                     // and abort the whole listing if a provider omits the MIME column.
@@ -1135,6 +1233,22 @@ class HttpServer(
     // Serve a sidecar subtitle file as WebVTT. SubRip (.srt) is converted on the fly; .vtt is
     // passed through (still normalised to guarantee a header). Bounded read (2 MB) — real
     // subtitle files are a few hundred KB at most, and this avoids buffering a huge mis-typed file.
+    private fun hashResponse(entry: FileEntry): Response {
+        return try {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            context.contentResolver.openInputStream(entry.uri)?.use { input ->
+                val buf = ByteArray(256 * 1024)
+                var n: Int
+                while (input.read(buf).also { n = it } != -1) md.update(buf, 0, n)
+            } ?: return errJson(Response.Status.NOT_FOUND, "Cannot open file")
+            val hex = md.digest().joinToString("") { "%02x".format(it) }
+            jsonResponse("""{"sha256":"$hex"}""")
+        } catch (e: Exception) {
+            Log.e(TAG, "hash failed: ${e.message}")
+            errJson(Response.Status.INTERNAL_ERROR, "Hash failed")
+        }
+    }
+
     private fun vttResponse(entry: FileEntry): Response {
         val maxBytes = 2 * 1024 * 1024
         val raw = try {
