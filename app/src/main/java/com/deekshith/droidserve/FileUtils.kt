@@ -205,31 +205,26 @@ object FileUtils {
 
         // Toolbar: status · actions · [spacer] · sort · view-toggle
         sb.append("""<div class="tb"><span class="st" id="st"></span>""")
-        // Action group: upload / mkdir / zip
-        val hasActions = allowUploads || allowZip
-        if (hasActions) {
-            sb.append("""<div class="tb-acts">""")
-            if (allowUploads) {
-                sb.append("""<button class="sb up" id="upbtn" title="Upload files" aria-label="Upload files">⬆ <span>Upload</span></button>""")
-                sb.append("""<button class="sb mkdir" id="mkdirbtn" title="New folder" aria-label="New folder">+ <span>Folder</span></button>""")
-            }
-            if (allowZip) {
-                val here = encodePath(urlPath)
-                val zipHref = if (here.isEmpty()) "/?zip=1" else "/$here?zip=1"
-                sb.append("""<a class="sb zipall" href="""").append(zipHref).append(tokAmp)
-                sb.append("""" aria-label="Download ZIP">⬇ ZIP</a>""")
-            }
-            sb.append("</div>")
+        // Action group: upload / mkdir / zip — always rendered so the affordance is present
+        sb.append("""<div class="tb-acts">""")
+        sb.append("""<button class="sb up" id="upbtn" title="Upload files" aria-label="Upload files">⬆ <span>Upload</span></button>""")
+        sb.append("""<button class="sb mkdir" id="mkdirbtn" title="New folder" aria-label="New folder">+ <span>Folder</span></button>""")
+        if (allowZip) {
+            val here = encodePath(urlPath)
+            val zipHref = if (here.isEmpty()) "/?zip=1" else "/$here?zip=1"
+            sb.append("""<a class="sb zipall" href="""").append(zipHref).append(tokAmp)
+            sb.append("""" aria-label="Download ZIP">⬇ ZIP</a>""")
         }
+        sb.append("</div>")
         // Push sort + view to the right
         sb.append("""<div class="tb-gap"></div>""")
         sb.append("""<select class="sort-sel" id="sortsel" aria-label="Sort order"><option value="t">Date ↓</option><option value="n">Name</option><option value="s">Size ↓</option></select>""")
         sb.append("""<button class="sb" id="viewtg" title="Grid / list view" aria-label="Toggle grid or list view">⊞ Grid</button>""")
         sb.append("</div>")   // close .tb
 
-        // Upload affordances (only when the server allows writes). Drag-drop is wired to the
-        // whole listing; these inputs + the queue panel are the explicit controls.
-        if (allowUploads) emitUploadUi(sb, overwritePolicy, urlPath)
+        // Upload affordances: drag-drop overlay, queue panel, hidden inputs — always present so
+        // the Upload / New-folder buttons always respond (the server still gates the actual API).
+        emitUploadUi(sb, overwritePolicy, urlPath)
 
         // Parent link — OUTSIDE the sortable list so it stays pinned at the top
         // and is never reordered/hidden by sorting or filtering.
@@ -364,7 +359,7 @@ object FileUtils {
         sb.append("Generated ").append(escHtml(formatDate(System.currentTimeMillis())))
         sb.append("</details>")
 
-        if (allowUploads) emitUploadScript(sb, urlPath, csrfToken ?: "", maxUploadBytes, overwritePolicy)
+        emitUploadScript(sb, urlPath, csrfToken ?: "", maxUploadBytes, overwritePolicy)
 
         sb.append(HTML_TAIL)
         return sb.toString()
@@ -498,7 +493,7 @@ xhr.onload=function(){
     xhr.send(blob);
   });
 }
-document.getElementById('upbtn').onclick=function(){closeMenus();upfile.click();};
+document.addEventListener('click',function(e){if(e.target.closest&&e.target.closest('#upbtn')){e.preventDefault();closeMenus();upfile.click();}});
 upfile.onchange=function(){addFiles(upfile.files,false);upfile.value='';};
 updir.onchange=function(){addFiles(updir.files,true);updir.value='';};
 document.getElementById('upq-x').onclick=function(){q.hidden=true;};
@@ -550,7 +545,7 @@ setTimeout(function(){renInp.select();},50);
 
 // New folder dialog
 var mkdirDlg=document.getElementById('dlg-mkdir'),mkdirInp=document.getElementById('dlg-mkdir-inp');
-document.getElementById('mkdirbtn').onclick=function(){closeMenus();mkdirInp.value='';mkdirDlg.classList.add('on');setTimeout(function(){mkdirInp.focus();},50);};
+document.addEventListener('click',function(e){if(e.target.closest&&e.target.closest('#mkdirbtn')){e.preventDefault();closeMenus();mkdirInp.value='';mkdirDlg.classList.add('on');setTimeout(function(){mkdirInp.focus();},50);}});
 document.getElementById('dlg-mkdir-cl').onclick=function(){mkdirDlg.classList.remove('on');};
 document.getElementById('dlg-mkdir-ok').onclick=function(){doMkdir();};
 mkdirInp.addEventListener('keydown',function(e){if(e.key==='Enter')doMkdir();else if(e.key==='Escape')mkdirDlg.classList.remove('on');});
