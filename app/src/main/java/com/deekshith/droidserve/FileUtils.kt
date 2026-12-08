@@ -470,6 +470,7 @@ function putUp(it,full){return new Promise(function(res,rej){
   var xhr=new XMLHttpRequest();xhr.open('PUT','/api/upload/'+enc(full));
   xhr.setRequestHeader('X-Droidserve-CSRF',CFG.csrf);xhr.setRequestHeader('X-Upload-Overwrite',CFG.ovr);
   xhr.upload.onprogress=function(e){if(e.lengthComputable)prog(it,e.loaded);};
+  xhr.timeout=20000;xhr.ontimeout=function(){it.state='err';it.msg='timeout';rej();};
   xhr.onload=function(){if(xhr.status>=200&&xhr.status<300){it.state='done';it.pct=100;res();}else{it.state='err';it.msg='HTTP '+xhr.status;rej();}};
   xhr.onerror=function(){it.state='err';it.msg='network';rej();};
   xhr.send(it.file);});}
@@ -486,8 +487,9 @@ function chunks(it,url,offset){
     var xhr=new XMLHttpRequest();xhr.open('PATCH',url);
     xhr.setRequestHeader('X-Droidserve-CSRF',CFG.csrf);xhr.setRequestHeader('Tus-Resumable','1.0.0');
     xhr.setRequestHeader('Upload-Offset',String(offset));xhr.setRequestHeader('Content-Type','application/offset+octet-stream');
-    xhr.upload.onprogress=function(e){if(e.lengthComputable)prog(it,offset+e.loaded);};
-    xhr.onload=function(){
+xhr.upload.onprogress=function(e){if(e.lengthComputable)prog(it,offset+e.loaded);};
+xhr.timeout=20000;xhr.ontimeout=function(){it.state='err';it.msg='timeout';rej();};
+xhr.onload=function(){
       if(xhr.status==409){var ro=parseInt(xhr.getResponseHeader('Upload-Offset')||'0',10);chunks(it,url,ro).then(res,rej);return;}
       if(xhr.status>=200&&xhr.status<300){var no=parseInt(xhr.getResponseHeader('Upload-Offset')||String(end),10);prog(it,no);chunks(it,url,no).then(res,rej);}
       else{it.msg='HTTP '+xhr.status;rej();}
@@ -518,7 +520,7 @@ var p=b.dataset.path,nm=b.closest('.item').dataset.name;
 if(!confirm('Delete "'+nm+'"? This cannot be undone.'))return;
 b.disabled=true;b.textContent='…';
 fetch('/api/files/'+encPath(p),{method:'DELETE',headers:fmHeaders(),credentials:'same-origin'})
-.then(function(r){if(!r.ok)throw 0;b.closest('.item').remove();})
+.then(function(r){if(!r.ok)throw 0;var it=b.closest('.item');it.remove();all=all.filter(function(x){return x!==it;});orig=orig.filter(function(x){return x!==it;});T=all.length;upd();})
 .catch(function(){b.disabled=false;b.textContent='🗑';alert('Delete failed.');});
 });
 
@@ -1291,9 +1293,10 @@ if(d<bestD){bestD=d;best=el;}});
 if(best){best.focus();best.scrollIntoView({block:'nearest'});}
 }
 document.addEventListener('keydown',function(e){
-var k=e.key;
+var k=e.key,ae=document.activeElement;
 if(k==='ArrowUp'||k==='ArrowDown'||k==='ArrowLeft'||k==='ArrowRight'){
-if(document.activeElement===q&&(k==='ArrowLeft'||k==='ArrowRight'))return; // let caret move in search box
+if(ae&&(ae.tagName==='INPUT'||ae.tagName==='TEXTAREA'||ae.tagName==='SELECT'))return;
+if(document.querySelector('.ds-dlg.on,.pl-ov.on,.lb-ov.on,.mu-ov.on,.lkov.on'))return;
 e.preventDefault();nav(k.slice(5).toLowerCase());
 }else if(k==='Enter'&&document.activeElement&&document.activeElement.tagName==='A'){
 // Anchors already activate on Enter in most browsers; this is a safe fallback.
@@ -1327,7 +1330,7 @@ function render(){
 curAlbum=null;var list=filtered();
 if(!list||!list.length){body.innerHTML='<div style="color:var(--mu)">No music found in the shared folder.</div>';return;}
 var h='<div class="mu-albums">';
-list.forEach(function(a,i){h+='<div class="mu-card" tabindex="0" data-i="'+i+'"><img class="mu-cov" loading="lazy" src="'+a.cover+'" onerror="this.style.visibility=\'hidden\'"><div class="mu-cap"><div class="mu-nm">'+esc(a.name)+'</div><div class="mu-ct">'+a.songs.length+' songs</div></div></div>';});
+list.forEach(function(a,i){h+='<div class="mu-card" tabindex="0" data-i="'+i+'"><img class="mu-cov" loading="lazy" src="'+esc(a.cover)+'" onerror="this.style.visibility=\'hidden\'"><div class="mu-cap"><div class="mu-nm">'+esc(a.name)+'</div><div class="mu-ct">'+a.songs.length+' songs</div></div></div>';});
 body.innerHTML=h+'</div>';
 Array.prototype.forEach.call(body.querySelectorAll('.mu-card'),function(c){
 function go(){showAlbum(list[+c.dataset.i]);}
@@ -1348,7 +1351,7 @@ function step(d){if(qi+d>=0&&qi+d<queue.length){qi+=d;var s=queue[qi];now.textCo
 document.getElementById('muprev').addEventListener('click',function(){step(-1);});
 document.getElementById('munext').addEventListener('click',function(){step(1);});
 audio.addEventListener('ended',function(){step(1);});
-q.addEventListener('input',function(){if(!curAlbum)render();});
+var mt;q.addEventListener('input',function(){clearTimeout(mt);mt=setTimeout(function(){if(!curAlbum)render();},60);});
 document.addEventListener('keydown',function(e){if(ov.classList.contains('on')&&e.key==='Escape')closeOv();});
 })();
 </script>
@@ -1360,7 +1363,14 @@ inp=document.getElementById('lkin'),addB=document.getElementById('lkadd');
 if(!btn)return;
 var ver=-1,open=false,polling=false;
 // Delegated remove — works for rows built lazily on group expand.
-body.addEventListener('click',function(e){var del=e.target.closest&&e.target.closest('.lk-del');if(del){e.stopPropagation();api('/api/links/remove?id='+encodeURIComponent(del.dataset.id));}});
+body.addEventListener('click',function(e){
+var del=e.target.closest&&e.target.closest('.lk-del');
+if(del){e.stopPropagation();api('/api/links/remove?id='+encodeURIComponent(del.dataset.id));return;}
+var clr=e.target.closest&&e.target.closest('#lkclr');
+if(clr){e.stopPropagation();api('/api/links/clear');return;}
+var gh=e.target.closest&&e.target.closest('.lk-grp');
+if(gh){e.stopPropagation();var i=gh.dataset.g,b=document.getElementById('lkg'+i);if(!b)return;if(b.dataset.built==='0'){b.innerHTML=groupBodyHtml(curGroups[curOrder[i]]||[]);b.dataset.built='1';}var op=b.style.display!=='none';b.style.display=op?'none':'';var ct=gh.querySelector('.lk-ct');ct.textContent=ct.textContent.replace(op?'▾':'▸',op?'▸':'▾');return;}
+});
 var iurl=document.getElementById('lkiurl'),iprev=document.getElementById('lkiprev'),
     iinfo=document.getElementById('lkiinfo'),ifile=document.getElementById('lkifile');
 function esc(t){var d=document.createElement('div');d.textContent=t||'';return d.innerHTML;}
@@ -1397,8 +1407,6 @@ h+='<div class="lk-gbody" id="lkg'+i+'" data-built="0" style="display:none"></di
 singles.slice(0,SMAX).forEach(function(l){h+=rowHtml(l);});
 if(singles.length>SMAX)h+=moreNote(SMAX,singles.length,'links');
 body.innerHTML=h;
-var c=document.getElementById('lkclr');if(c)c.addEventListener('click',function(){api('/api/links/clear');});
-Array.prototype.forEach.call(body.querySelectorAll('.lk-grp'),function(gh){gh.addEventListener('click',function(){var i=gh.dataset.g,b=document.getElementById('lkg'+i);if(!b)return;if(b.dataset.built==='0'){b.innerHTML=groupBodyHtml(curGroups[curOrder[i]]||[]);b.dataset.built='1';}var op=b.style.display!=='none';b.style.display=op?'none':'';var ct=gh.querySelector('.lk-ct');ct.textContent=ct.textContent.replace(op?'▾':'▸',op?'▸':'▾');});});
 }
 function api(u){return fetch(u,{credentials:'same-origin'}).then(function(r){return r.ok?r.json():null;}).then(function(d){if(d)render(d);}).catch(function(){});}
 function load(){api('/api/links');}
@@ -1486,7 +1494,7 @@ if(ifile)ifile.addEventListener('change',function(){
 function poll(){if(polling)return;polling=true;(function loop(){
 if(!open){polling=false;return;}
 fetch('/api/links/poll?since='+ver,{credentials:'same-origin'}).then(function(r){return r.status===200?r.json():null;})
-.then(function(d){if(d&&open)render(d);if(open)loop();else polling=false;})
+.then(function(d){if(d&&open)render(d);if(open)setTimeout(loop,1000);else polling=false;})
 .catch(function(){if(open)setTimeout(loop,2000);else polling=false;});
 })();}
 })();
