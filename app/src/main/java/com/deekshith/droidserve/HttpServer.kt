@@ -2322,11 +2322,12 @@ private class SilentAudioKeepAlive {
         ).coerceAtLeast(1_024)
 
         val attrs = android.media.AudioAttributes.Builder()
-            // Sonification (UI/notification sound), NOT media. This still keeps the process
-            // in an audio-active/perceptible state so OEM freezers leave it running, but it
-            // is NOT treated as a music player, so no "now playing" media notification appears.
-            .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
-            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            // USAGE_MEDIA is the signal Transsion XOS/PowerGenie whitelists from its cgroup
+            // freezer. SONIFICATION/NOTIFICATION are NOT whitelisted, so the process gets
+            // frozen mid-transfer despite the foreground service. Zero volume + no MediaSession
+            // = fully silent; it won't show a media notification or duck other audio.
+            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
             .build()
         val format = android.media.AudioFormat.Builder()
             .setSampleRate(sampleRate)
