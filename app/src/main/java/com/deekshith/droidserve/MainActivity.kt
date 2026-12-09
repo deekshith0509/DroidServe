@@ -376,7 +376,6 @@ fun DroidServeApp() {
 
             // ── Battery warning (aggressive OEM ROMs freeze the server) ──────────
             AnimatedVisibility(visible = !batteryExempt) {
-                val transsion = isTranssionDevice()
                 Card(
                     modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
@@ -386,16 +385,11 @@ fun DroidServeApp() {
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Text("Allow background running", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                if (transsion) "Tap Fix, then also enable Auto-start for DroidServe in Settings → Battery."
-                                else "Without this the server may freeze when the app is in the background.",
+                            Text("Without this the server may freeze when the screen locks.",
                                 style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
                         }
                         Spacer(Modifier.width(8.dp))
-                        Column(horizontalAlignment = androidx.compose.ui.Alignment.End) {
-                            TextButton(onClick = { requestBatteryExemption(context, batteryLauncher) }) { Text("Fix") }
-                            if (transsion) TextButton(onClick = { openTranssionAutoStart(context) }) { Text("Auto-start") }
-                        }
+                        TextButton(onClick = { requestBatteryExemption(context, batteryLauncher) }) { Text("Fix") }
                     }
                 }
             }
@@ -716,32 +710,6 @@ private fun requestBatteryExemption(
         try { context.startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
         catch (_: Exception) {}
     }
-}
-
-private fun isTranssionDevice(): Boolean {
-    val m = android.os.Build.MANUFACTURER.lowercase()
-    val b = android.os.Build.BRAND.lowercase()
-    return m in setOf("transsion", "infinix", "tecno", "itel") ||
-           b in setOf("infinix", "tecno", "itel")
-}
-
-// Best-effort deep-link to Transsion XOS Auto-start management; falls back to App Info.
-private fun openTranssionAutoStart(context: Context) {
-    val candidates = listOf(
-        "com.transsion.powermanager" to "com.transsion.powermanager.ui.AutoStartManageActivity",
-        "com.infinix.powermanager"   to "com.infinix.powermanager.ui.AutoStartManageActivity",
-    )
-    for ((pkg, cls) in candidates) {
-        try {
-            context.startActivity(Intent().setClassName(pkg, cls).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            return
-        } catch (_: Exception) {}
-    }
-    // Fallback: App Info page where the user can find the setting manually
-    try {
-        context.startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-            Uri.parse("package:${context.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-    } catch (_: Exception) {}
 }
 
 private fun shareQr(context: Context, bmp: Bitmap) {
