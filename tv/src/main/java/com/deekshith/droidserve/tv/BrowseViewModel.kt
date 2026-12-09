@@ -970,7 +970,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
                 // Video (or anything else) → native player via ACTION_VIEW, where hardware
                 // decoding and broad codec support matter. Hand it the last resume position so
                 // playback continues where it stopped.
-                _open.tryEmit(OpenRequest(entry.url, entry.mime, entry.subUrl, playback.get(entry.url)))
+                _open.tryEmit(OpenRequest(entry.url, entry.mime, entry.subUrl, playback.get(entry.url), forceChooser = true))
             }
         }
     }

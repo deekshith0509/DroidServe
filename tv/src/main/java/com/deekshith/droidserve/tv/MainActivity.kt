@@ -128,10 +128,11 @@ class MainActivity : ComponentActivity() {
             if (req.resumeMs > 0) {
                 putExtra("position", req.resumeMs.toLong())       // VLC
                 putExtra("return_result", true)                   // MX: ask it to report back
-            } else if (isVideo && !req.forceChooser) {
+            } else if (isVideo) {
                 putExtra("return_result", true)
             }
         }
+        lastVideoUrl = if (isVideo) req.url else null
         if (req.forceChooser) {
             try {
                 startActivityForResult(Intent.createChooser(intent, "Open with"), REQ_PLAYER)
@@ -140,7 +141,6 @@ class MainActivity : ComponentActivity() {
             }
             return
         }
-        lastVideoUrl = if (isVideo) req.url else null
         try {
             if (isVideo) startActivityForResult(intent, REQ_PLAYER) else {
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); startActivity(intent)

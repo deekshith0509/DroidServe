@@ -21,8 +21,8 @@ android {
         applicationId = "com.deekshith.droidserve.tv"
         minSdk = 21
         targetSdk = 35
-        versionCode = 42
-        versionName = "1.15.5"
+        versionCode = 43
+        versionName = "1.15.8"
     }
 
     signingConfigs {
