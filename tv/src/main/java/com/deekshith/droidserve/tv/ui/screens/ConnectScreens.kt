@@ -105,6 +105,7 @@ fun DiscoveryScreen(
     isChannelSaved: (String) -> Boolean,
     onToggleShowAll: () -> Unit,
     onOpenCatalog: () -> Unit,
+    onResume: (StreamLink) -> Unit = {},
 ) {
     val firstFocus = remember { FocusRequester() }
     val searchFocus = remember { FocusRequester() }
@@ -154,6 +155,10 @@ fun DiscoveryScreen(
                         Spacer(Modifier.height(12.dp))
                         DsTextField(state.filter, onFilter, "Search saved links & playlists…", Modifier.width(380.dp).focusRequester(searchFocus).focusProperties { down = firstFocus })
                         LaunchedEffect(Unit) { runCatching { searchFocus.requestFocus() } }
+                    }
+                    state.lastChannel?.let { ch ->
+                        Spacer(Modifier.height(10.dp))
+                        NavChip("▶ Resume: ${ch.label}", DsIcons.Play, active = false) { onResume(ch) }
                     }
                     Spacer(Modifier.height(20.dp))
                     SectionLabel("Devices on your network")

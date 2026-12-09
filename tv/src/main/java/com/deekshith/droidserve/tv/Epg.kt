@@ -58,7 +58,12 @@ object Epg {
         // different channels, so caching under the bare URL starves whichever opens second of its EPG.
         val key = guideUrl + "#" + wantedIds.sorted().hashCode()
         val now = System.currentTimeMillis()
-        lock.withLock { cache[key]?.let { (at, v) -> if (v != null && now - at < CACHE_TTL_MS) return v } }
+        lock.withLock {
+            cache[key]?.let { (at, v) ->
+                val ttl = if (v != null) CACHE_TTL_MS else 5 * 60 * 1000L
+                if (now - at < ttl) return v
+            }
+        }
         val parsed = withContext(Dispatchers.IO) {
             runCatching {
                 val text = fetch(guideUrl)
@@ -99,7 +104,8 @@ object Epg {
             if (wanted.isNotEmpty() && channel !in wanted) continue
             val start = parseTime(attr(attrs, "start")) ?: continue
             val stop = parseTime(attr(attrs, "stop")) ?: (start + 3_600_000)
-            val title = TITLE.find(m.groupValues[2])?.groupValues?.get(1)?.let { unescape(it).trim() } ?: continue
+            val title = TITLE.find(m.groupValues[2])?.groupValues?.get(1)
+                ?.let { unescape(it).replace(Regex("<[^>]+>"), "").trim() } ?: continue
             if (title.isNotEmpty()) out.add(Programme(channel, start, stop, title))
         }
         return out

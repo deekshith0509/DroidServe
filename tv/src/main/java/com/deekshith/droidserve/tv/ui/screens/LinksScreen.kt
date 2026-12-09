@@ -270,6 +270,7 @@ internal fun LinkRow(l: StreamLink, modifier: Modifier, saved: Boolean = false, 
             Text(l.label, style = DsType.Item, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(l.url, style = DsType.Caption, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
+        if (!l.playable) { Badge("⚠"); Spacer(Modifier.width(8.dp)) }
         if (saved) { Badge("SAVED"); Spacer(Modifier.width(12.dp)) }
         DsIcon(DsIcons.Play, tint = if (focused) DsColor.Amber else DsColor.Muted, size = 18.dp)
     }

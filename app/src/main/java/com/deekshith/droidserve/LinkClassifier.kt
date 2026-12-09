@@ -23,7 +23,7 @@ object LinkClassifier {
 
     /** Sniff: does [body] look like any M3U playlist? Used when the Content-Type is unhelpful. */
     fun looksLikeM3u(body: String): Boolean =
-        body.trimStart().startsWith("#EXTM3U", ignoreCase = true)
+        body.trimStart().let { it.startsWith("#EXTM3U", ignoreCase = true) || it.startsWith("#EXTINF", ignoreCase = true) }
 
     fun classify(body: String): Kind {
         var entries = 0
@@ -33,7 +33,7 @@ object LinkClassifier {
             when {
                 line.startsWith("#EXT-X-", ignoreCase = true) -> return Kind.HLS_STREAM
                 line.startsWith("#") -> {}            // #EXTM3U / #EXTINF / other directives
-                else -> entries++                     // a URL line = one channel (or HLS segment)
+                else -> if (line.contains("://")) entries++  // only absolute URLs count — bare HLS segment paths don't
             }
         }
         return if (entries >= 2) Kind.COLLECTION else Kind.SINGLE

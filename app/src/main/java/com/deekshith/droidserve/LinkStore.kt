@@ -68,7 +68,7 @@ object LinkStore {
     fun addBatch(items: List<NewLink>, group: String? = null): Pair<Int, List<Link>> = synchronized(lock) {
         val grp = group?.let { sanitize(it) }?.ifEmpty { null }
         fun opt(s: String?) = s?.let { sanitize(it) }?.ifEmpty { null }
-        for (item in items) {
+        for (item in items.reversed()) {
             val clean = sanitize(item.url); if (clean.isEmpty()) continue
             links.removeAll { it.url == clean }
             val lbl = sanitize(item.label.orEmpty()).ifEmpty { sanitize(labelFor(clean)) }.ifEmpty { clean.take(60) }
@@ -122,9 +122,11 @@ object LinkStore {
     private fun persist() {
         val f = file ?: return
         runCatching {
-            f.writeText(links.joinToString("\n") {
+            val tmp = java.io.File(f.parent, f.name + ".tmp")
+            tmp.writeText(links.joinToString("\n") {
                 "${it.addedAt}\t${it.id}\t${it.url}\t${it.label}\t${if (it.playable) 1 else 0}\t${it.group ?: ""}\t${it.logo ?: ""}\t${it.tvgId ?: ""}\t${it.userAgent ?: ""}\t${it.referrer ?: ""}\t${it.tvgUrl ?: ""}"
             })
+            if (!tmp.renameTo(f)) { tmp.copyTo(f, overwrite = true); tmp.delete() }
         }
     }
 

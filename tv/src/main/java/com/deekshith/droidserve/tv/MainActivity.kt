@@ -83,7 +83,7 @@ class MainActivity : ComponentActivity() {
                     Box(Modifier.fillMaxSize().background(DsColor.Ink)) {
                         when (val s = screen) {
                             is UiScreen.PlaylistDetail -> SavedPlaylistScreen(s, vm::setPlaylistFilter, vm::onLinkClick, vm::removeSavedPlaylist, vm::saveChannelToHome, vm::removeSavedChannel, vm::isChannelSaved)
-                            is UiScreen.Discovery -> DiscoveryScreen(s, vm::connect, vm::connectManual, vm::rescan, vm::setDiscoveryFilter, vm::openSavedPlaylist, vm::onLinkClick, vm::removeSavedPlaylist, vm::removeSavedChannel, vm::saveChannelToHome, vm::isChannelSaved, vm::toggleShowAll, vm::openCatalog)
+                            is UiScreen.Discovery -> DiscoveryScreen(s, vm::connect, vm::connectManual, vm::rescan, vm::setDiscoveryFilter, vm::openSavedPlaylist, vm::onLinkClick, vm::removeSavedPlaylist, vm::removeSavedChannel, vm::saveChannelToHome, vm::isChannelSaved, vm::toggleShowAll, vm::openCatalog, vm::onLinkClick)
                             is UiScreen.Auth -> AuthScreen(s, vm::submitAuth, vm::forgetSaved)
                             is UiScreen.Browse -> BrowseScreen(s, vm::onEntryClick, vm::setFilter, vm::setSort, vm::clearCastToast, vm::toggleView, vm::openMusic, vm::openLinks, vm::cycleDensity) { vm.openFolder(s.server, s.path) }
                             is UiScreen.Viewer -> ViewerScreen(s)

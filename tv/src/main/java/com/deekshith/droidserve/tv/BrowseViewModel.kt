@@ -15,6 +15,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.deekshith.droidserve.tv.ui.GridDensity
+import org.json.JSONObject
 
 enum class SortMode { DEFAULT, NAME, SIZE }
 
@@ -48,7 +49,8 @@ sealed interface UiScreen {
         val savedPlaylists: List<SavedPlaylist> = emptyList(),
         val savedChannels: List<StreamLink> = emptyList(),
         val filter: String = "",
-        val showAll: Boolean = false
+        val showAll: Boolean = false,
+        val lastChannel: StreamLink? = null,
     ) : UiScreen {
         private val f get() = filter.trim().lowercase()
         // Flat "All" view: every link (standalone + inside every playlist), each tagged with its
@@ -267,7 +269,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
     // Launch at Home (saved playlists/channels). Discovery is reached via "Connect PC".
     // Launch at the device picker (Discovery), which also surfaces saved playlists/channels below
     // the servers so they're reachable without connecting to a phone.
-    private val _screen = MutableStateFlow<UiScreen>(UiScreen.Discovery(savedPlaylists = saved.playlists(), savedChannels = saved.channels(), showAll = showAll))
+    private val _screen = MutableStateFlow<UiScreen>(UiScreen.Discovery(savedPlaylists = saved.playlists(), savedChannels = saved.channels(), showAll = showAll, lastChannel = loadLastChannel()))
     val screen: StateFlow<UiScreen> = _screen.asStateFlow()
 
     private val _connection = MutableStateFlow(ConnectionState.Live)
@@ -382,7 +384,12 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
                 // show the prompt (pre-filled with any saved value).
                 promptOrUseSaved(server)
             } catch (e: Exception) {
-                _screen.value = discoveryScreen(error = "Could not reach ${server.host}:${server.port} — ${e.message}")
+                val msg = when (e) {
+                    is java.net.SocketTimeoutException -> "Connection timed out — is the phone on the same Wi-Fi?"
+                    is java.net.ConnectException -> "Connection refused — is DroidServe running on the phone?"
+                    else -> e.message ?: "Unknown error"
+                }
+                _screen.value = discoveryScreen(error = "Could not reach ${server.host}:${server.port} — $msg")
             }
         }
     }
@@ -592,8 +599,8 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
             _open.tryEmit(OpenRequest(link.url, "", forceChooser = true)); return
         }
         if (!link.playable) {
-            // Resolve watch pages before in-app play.
             viewModelScope.launch {
+                _toast.tryEmit("Resolving stream…")
                 val resolved = StreamResolver.resolveForPlay(getApplication(), link)
                 if (resolved.playable) {
                     val ctx = channelContext()
@@ -697,11 +704,15 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         val cat = _screen.value as? UiScreen.Catalog ?: return
         _screen.value = cat.copy(loadingBundle = entry.label)
         viewModelScope.launch {
-            val channels = runCatching {
+            val result = runCatching {
                 if (entry.builtin) withContext(Dispatchers.IO) { readBuiltinBundle(entry.code) }
                 else IptvCatalog.fetchBundle(entry.url)
-            }.getOrDefault(emptyList())
+            }
             val cur = _screen.value as? UiScreen.Catalog ?: return@launch
+            val channels = result.getOrElse { e ->
+                _screen.value = cur.copy(loadingBundle = null, error = "Failed to load “${entry.label}”: ${e.message}")
+                return@launch
+            }
             if (channels.isEmpty()) {
                 _screen.value = cur.copy(loadingBundle = null, error = "No channels found in “${entry.label}”")
             } else {
@@ -1073,7 +1084,27 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         UiScreen.Discovery(
             servers = discovered.values.toList(), error = error, connecting = connecting, scanning = scanning,
             savedPlaylists = saved.playlists(), savedChannels = saved.channels(), showAll = showAll,
+            lastChannel = loadLastChannel(),
         )
+
+    private fun saveLastChannel(link: StreamLink) = runCatching {
+        prefs.edit().putString("last_channel", JSONObject().apply {
+            put("id", link.id); put("url", link.url); put("label", link.label)
+            put("addedAt", link.addedAt); put("playable", link.playable)
+            link.group?.let { put("group", it) }; link.logo?.let { put("logo", it) }
+            link.tvgId?.let { put("tvgId", it) }; link.userAgent?.let { put("userAgent", it) }
+            link.referrer?.let { put("referrer", it) }; link.tvgUrl?.let { put("tvgUrl", it) }
+        }.toString()).apply()
+    }
+
+    private fun loadLastChannel(): StreamLink? = runCatching {
+        val s = prefs.getString("last_channel", null) ?: return null
+        val o = JSONObject(s)
+        fun str(k: String) = o.optString(k, "").takeIf { it.isNotEmpty() }
+        StreamLink(o.optString("id"), o.optString("url"), o.optString("label"),
+            o.optLong("addedAt"), o.optBoolean("playable", true),
+            str("group"), str("logo"), str("tvgId"), str("userAgent"), str("referrer"), str("tvgUrl"))
+    }.getOrNull()
 
     fun toggleShowAll() {
         showAll = !showAll
@@ -1154,6 +1185,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
             is UiScreen.ChannelPlayer -> {
                 // Back closes the overlay first, then leaves the player for the screen we came from.
                 if (cur.overlayOpen) { _screen.value = cur.copy(overlayOpen = false); return true }
+                saveLastChannel(cur.current)
                 epgJob?.cancel(); zapJob?.cancel(); stopRemoteLoop()
                 _screen.value = playerReturn ?: discoveryScreen()
                 playerReturn = null

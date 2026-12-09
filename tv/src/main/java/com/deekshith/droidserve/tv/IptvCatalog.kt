@@ -1,6 +1,7 @@
 package com.deekshith.droidserve.tv
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.net.HttpURLConnection
@@ -48,11 +49,11 @@ object IptvCatalog {
 
     fun languages(): List<Entry> = LANGS.map { (c, n) -> Entry(n, "$PL/languages/$c.m3u", c) }
 
-    /** Fetch the Countries + Categories index lists from iptv-org. */
+    /** Fetch the Countries + Categories index lists from iptv-org (in parallel). */
     suspend fun fetchRemote(): Pair<List<Entry>, List<Entry>> = withContext(Dispatchers.IO) {
-        val countries = runCatching { parseCountries(fetch("$API/countries.json")) }.getOrDefault(emptyList())
-        val categories = runCatching { parseCategories(fetch("$API/categories.json")) }.getOrDefault(emptyList())
-        countries to categories
+        val countriesD = async { runCatching { parseCountries(fetch("$API/countries.json")) }.getOrDefault(emptyList()) }
+        val categoriesD = async { runCatching { parseCategories(fetch("$API/categories.json")) }.getOrDefault(emptyList()) }
+        countriesD.await() to categoriesD.await()
     }
 
     suspend fun fetchBundle(url: String): List<StreamLink> = withContext(Dispatchers.IO) {
@@ -89,10 +90,13 @@ object IptvCatalog {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 8000; readTimeout = 20000
             setRequestProperty("User-Agent", "DroidServe-TV")
+            setRequestProperty("Accept-Encoding", "gzip")
         }
         try {
             if (conn.responseCode !in 200..299) throw RuntimeException("HTTP ${conn.responseCode}")
-            return conn.inputStream.use { it.readCapped(MAX_BYTES) }
+            val gz = conn.contentEncoding?.contains("gzip", true) == true
+            val input = if (gz) java.util.zip.GZIPInputStream(conn.inputStream) else conn.inputStream
+            return input.use { it.readCapped(MAX_BYTES) }
         } finally { conn.disconnect() }
     }
 }

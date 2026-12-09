@@ -128,6 +128,7 @@ fun ChannelPlayerScreen(
     var sleepMin by remember { mutableIntStateOf(0) }
     var slept by remember { mutableStateOf(false) }
     var userPaused by remember { mutableStateOf(false) }
+    var retryCtr by remember { mutableIntStateOf(0) }
 
     DisposableEffect(exo) {
         val listener = object : Player.Listener {
@@ -191,7 +192,7 @@ fun ChannelPlayerScreen(
     }
 
     val current = state.current
-    LaunchedEffect(current.id) {
+    LaunchedEffect(current.id, retryCtr) {
         failed = false; slept = false; userPaused = false; reconnectAttempt = 0; lastReadyAt[0] = 0L
         handler.removeCallbacksAndMessages(null)
         val http = DefaultHttpDataSource.Factory()
@@ -226,6 +227,7 @@ fun ChannelPlayerScreen(
             .focusable()
             .onPreviewKeyEvent { ev ->
                 if (state.overlayOpen || menuOpen || ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                infoVisible = true
                 val code = ev.nativeKeyEvent.keyCode
                 if (slept) {
                     return@onPreviewKeyEvent when (code) {
@@ -233,6 +235,9 @@ fun ChannelPlayerScreen(
                         KeyEvent.KEYCODE_MEDIA_PLAY -> { slept = false; exo.play(); true }
                         else -> false
                     }
+                }
+                if (failed && (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER)) {
+                    retryCtr++; return@onPreviewKeyEvent true
                 }
                 digitOf(code)?.let { onDigit(it); return@onPreviewKeyEvent true }
                 when (code) {
@@ -273,7 +278,7 @@ fun ChannelPlayerScreen(
                 Spacer(Modifier.height(10.dp))
                 Text("Can't play “${current.label}”", style = DsType.Title)
                 Spacer(Modifier.height(4.dp))
-                Text("Press ↑/↓ for another channel, or MENU → open externally.", style = DsType.Meta)
+                Text("Press OK to retry · ↑/↓ for another channel · MENU to open externally", style = DsType.Meta)
             }
             reconnectAttempt > 0 -> Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
                 CircularProgressIndicator(color = DsColor.Amber, modifier = Modifier.size(48.dp))

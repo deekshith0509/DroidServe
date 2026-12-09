@@ -207,7 +207,12 @@ class DroidServeClient(
                 }
             }
             val truncated = total >= maxBytes
-            val body = String(buf, 0, total, Charsets.UTF_8)
+            val cs = conn.contentType
+                ?.substringAfter("charset=", "")?.substringBefore(';')?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { runCatching { java.nio.charset.Charset.forName(it) }.getOrNull() }
+                ?: Charsets.UTF_8
+            val body = String(buf, 0, total, cs)
             return if (truncated) "$body\n\n… (truncated)" else body
         } finally {
             conn.disconnect()

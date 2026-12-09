@@ -408,6 +408,11 @@ class HttpServer(
                     (java.net.URL(urlParam).openConnection() as java.net.HttpURLConnection).run {
                         connectTimeout = 8_000; readTimeout = 12_000
                         setRequestProperty("User-Agent", "Mozilla/5.0 DroidServe")
+                        connect()
+                        val code = responseCode
+                        if (code !in 200..299) { disconnect(); return errJson(Response.Status.INTERNAL_ERROR, "URL returned HTTP $code") }
+                        val ct = contentType?.lowercase() ?: ""
+                        if (ct.contains("html")) { disconnect(); return errJson(Response.Status.BAD_REQUEST, "URL returned a web page, not a playlist") }
                         try { inputStream.use { readCapped(it, options.importMaxBytes) } }
                         finally { disconnect() }
                     }
