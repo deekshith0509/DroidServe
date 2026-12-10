@@ -150,8 +150,6 @@ data class ServerOptions(
     // ── Request size limits (DoS protection) ──
     val maxRequestHeaderBytes: Int = 64 * 1024,   // 64 KB header cap
     val maxRequestBodyBytes: Long = 10 * 1024 * 1024L, // 10 MB body cap
-    // ── Per-client concurrency (prevents a single client from starving the pool) ──
-    val maxConnectionsPerClient: Int = 8,   // max concurrent sockets per remote IP
     // ── Compression ──
     val gzipEnabled: Boolean = true,        // gzip compress JSON responses
     val gzipMinBytes: Int = 1024,           // only compress bodies >= 1 KB
@@ -284,12 +282,6 @@ class HttpServer(
         }
     )
 
-    // ── Per-client connection tracker: prevents a single client from opening dozens of
-    //     sockets and starving the thread pool. Keyed by remote IP string.
-    private val clientConns: MutableMap<String, AtomicInteger> = Collections.synchronizedMap(
-        HashMap()
-    )
-
     // ── Executor observability metrics ──
     @Volatile private var poolRejectedCount = 0L
     @Volatile private var poolPeakActive = 0
@@ -299,9 +291,6 @@ class HttpServer(
     //     kernel TCP give-up (~15 min).
     private val LONG_POLL_WATCHDOG_MS = 28_000L
     private val activePolls: MutableMap<String, Long> = Collections.synchronizedMap(HashMap())
-    // IP passed from accept() → exec() on the same thread; and handler→IP map for closed() on another thread.
-    private val lastAcceptedIp = ThreadLocal<String>()
-    private val handlerIpMap = ConcurrentHashMap<ClientHandler, String>()
     @Volatile private var watchdogRunning = true
     private val watchdogThread: Thread = Thread({
         while (watchdogRunning) {
@@ -364,7 +353,6 @@ class HttpServer(
                 return object : ServerSocket() {
                     override fun accept(): Socket = super.accept().also { s ->
                         runCatching {
-                            lastAcceptedIp.set(s.inetAddress?.hostAddress ?: "?")
                             s.tcpNoDelay = true
                             s.keepAlive = true
                             s.soTimeout = options.socketReadTimeoutMs
@@ -391,29 +379,9 @@ class HttpServer(
 
             override fun closed(clientHandler: ClientHandler) {
                 running.remove(clientHandler)
-                val ip = handlerIpMap.remove(clientHandler) ?: return
-                synchronized(clientConns) {
-                    clientConns[ip]?.let { count ->
-                        val remaining = count.decrementAndGet()
-                        if (remaining <= 0) clientConns.remove(ip)
-                    }
-                }
             }
 
             override fun exec(clientHandler: ClientHandler) {
-                val ip = lastAcceptedIp.get() ?: "?"
-                handlerIpMap[clientHandler] = ip
-                synchronized(clientConns) {
-                    val active = clientConns.getOrPut(ip) { AtomicInteger(0) }
-                    if (active.get() >= options.maxConnectionsPerClient) {
-                        Log.w(TAG, "Client $ip exceeded ${options.maxConnectionsPerClient} concurrent connections — rejecting")
-                        handlerIpMap.remove(clientHandler)
-                        try { clientHandler.close() } catch (_: Exception) {}
-                        return
-                    }
-                    active.incrementAndGet()
-                }
-
                 try {
                     executor.execute {
                         running.add(clientHandler)
@@ -427,13 +395,6 @@ class HttpServer(
                 } catch (e: RejectedExecutionException) {
                     poolRejectedCount++
                     Log.w(TAG, "Pool saturated — dropping (active=${executor.activeCount}, rejected=$poolRejectedCount, peak=$poolPeakActive)")
-                    // Release the connection slot we reserved above.
-                    synchronized(clientConns) {
-                        clientConns[ip]?.let { count ->
-                            val remaining = count.decrementAndGet()
-                            if (remaining <= 0) clientConns.remove(ip)
-                        }
-                    }
                     try { clientHandler.close() } catch (_: Exception) {}
                 }
             }
@@ -502,11 +463,7 @@ class HttpServer(
             append("\"poolActive\":").append(executor.activeCount).append(",")
             append("\"poolQueueSize\":").append(executor.queue.size).append(",")
             append("\"poolRejected\":").append(poolRejectedCount).append(",")
-            append("\"poolPeakActive\":").append(poolPeakActive).append(",")
-            append("\"clientConns\":{")
-            val conns = synchronized(clientConns) { clientConns.map { it.key to it.value.get() } }
-            append(conns.joinToString(",") { "\"" + it.first + "\":" + it.second })
-            append("}")
+            append("\"poolPeakActive\":").append(poolPeakActive)
             append("}")
         }
         return jsonResponse(body)
