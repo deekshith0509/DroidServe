@@ -36,15 +36,26 @@ object IptvCatalog {
     /** Instant, no-network. Leads with the shipped offline bundle, then popular one-tap iptv-org picks. */
     fun featured(): List<Entry> = listOf(
         Entry("⭐ Hyderabad Telugu — built-in (offline)", "builtin:hyderabad_telugu", "hyderabad_telugu", builtin = true),
+        // Indian regional languages
         Entry("Telugu", "$PL/languages/tel.m3u", "tel"),
         Entry("Hindi", "$PL/languages/hin.m3u", "hin"),
-        Entry("English", "$PL/languages/eng.m3u", "eng"),
+        Entry("Tamil", "$PL/languages/tam.m3u", "tam"),
+        Entry("Kannada", "$PL/languages/kan.m3u", "kan"),
+        Entry("Malayalam", "$PL/languages/mal.m3u", "mal"),
+        Entry("Bengali", "$PL/languages/ben.m3u", "ben"),
+        Entry("Marathi", "$PL/languages/mar.m3u", "mar"),
+        // Country bundle
         Entry("India — all channels", "$PL/countries/in.m3u", "IN"),
+        // Global categories
         Entry("News", "$PL/categories/news.m3u", "news"),
+        Entry("Entertainment", "$PL/categories/entertainment.m3u", "entertainment"),
         Entry("Movies", "$PL/categories/movies.m3u", "movies"),
         Entry("Kids", "$PL/categories/kids.m3u", "kids"),
         Entry("Sports", "$PL/categories/sports.m3u", "sports"),
         Entry("Music", "$PL/categories/music.m3u", "music"),
+        Entry("Religious", "$PL/categories/religious.m3u", "religious"),
+        Entry("Documentary", "$PL/categories/documentary.m3u", "documentary"),
+        Entry("English", "$PL/languages/eng.m3u", "eng"),
     )
 
     fun languages(): List<Entry> = LANGS.map { (c, n) -> Entry(n, "$PL/languages/$c.m3u", c) }

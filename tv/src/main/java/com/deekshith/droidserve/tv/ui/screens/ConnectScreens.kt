@@ -12,10 +12,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -194,6 +196,25 @@ fun DiscoveryScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     NavChip(if (state.scanning) "Scanning…" else "Rescan", DsIcons.Refresh, active = false, modifier = if (emptyLanding) Modifier.focusRequester(firstFocus) else Modifier) { if (!state.scanning) onRescan() }
                     ManualConnect(onManual)
+                }
+            }
+
+            val recent = state.recentChannels
+            if (recent.isNotEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Column {
+                        Spacer(Modifier.height(22.dp))
+                        SectionLabel("Recently Watched")
+                        Spacer(Modifier.height(10.dp))
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            contentPadding = PaddingValues(horizontal = 4.dp),
+                        ) {
+                            items(recent, key = { "rec:" + it.url }) { c ->
+                                MediaTile(c.label, c.group ?: "Channel", c.logo, iconForLink(c.url), 16f / 9f, Modifier.width(200.dp), ContentScale.Fit) { onPlayChannel(c) }
+                            }
+                        }
+                    }
                 }
             }
 

@@ -60,6 +60,7 @@ sealed interface UiScreen {
         val filter: String = "",
         val showAll: Boolean = false,
         val lastChannel: StreamLink? = null,
+        val recentChannels: List<StreamLink> = emptyList(),
     ) : UiScreen {
         private val f get() = filter.trim().lowercase()
         // Flat "All" view: every link (standalone + inside every playlist), each tagged with its
@@ -289,6 +290,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
     private val creds = CredentialStore(app)
     private val playback = PlaybackStore(app)
     private val saved = SavedStore(app)
+    private val history = HistoryStore(app)
     private val prefs = app.getSharedPreferences("ds_tv", android.content.Context.MODE_PRIVATE)
     // Default to the list view: DroidServe serves arbitrary files that usually have no artwork, so
     // a list reads better than a poster wall. Users can switch to the grid, which is then remembered.
@@ -298,7 +300,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
     // Launch at Home (saved playlists/channels). Discovery is reached via "Connect PC".
     // Launch at the device picker (Discovery), which also surfaces saved playlists/channels below
     // the servers so they're reachable without connecting to a phone.
-    private val _screen = MutableStateFlow<UiScreen>(UiScreen.Discovery(savedPlaylists = saved.playlists(), savedChannels = saved.channels(), showAll = showAll, lastChannel = loadLastChannel()))
+    private val _screen = MutableStateFlow<UiScreen>(UiScreen.Discovery(savedPlaylists = saved.playlists(), savedChannels = saved.channels(), showAll = showAll, lastChannel = loadLastChannel(), recentChannels = history.get()))
     val screen: StateFlow<UiScreen> = _screen.asStateFlow()
 
     private val _connection = MutableStateFlow(ConnectionState.Live)
@@ -662,6 +664,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         val i = index.coerceIn(0, channels.lastIndex)
         playerReturn = _screen.value
         _screen.value = UiScreen.ChannelPlayer(channels, i, title = title)
+        history.record(channels[i])
         loadEpg(channels[i])
         startRemoteLoop(); reportNowPlaying()
     }
@@ -771,6 +774,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         val n = s.channels.size; if (n == 0) return
         val idx = ((s.index + delta) % n + n) % n   // wrap both directions
         _screen.value = s.copy(index = idx, numberInput = "", epg = null, prevIndex = s.index)
+        history.record(s.channels[idx])
         loadEpg(s.channels[idx]); reportNowPlaying()
     }
 
@@ -778,6 +782,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         val s = _screen.value as? UiScreen.ChannelPlayer ?: return
         if (index !in s.channels.indices || index == s.index) { setChannelOverlay(false); return }
         _screen.value = s.copy(index = index, overlayOpen = false, numberInput = "", epg = null, prevIndex = s.index)
+        history.record(s.channels[index])
         loadEpg(s.channels[index]); reportNowPlaying()
     }
 
@@ -1123,7 +1128,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         UiScreen.Discovery(
             servers = discovered.values.toList(), error = error, connecting = connecting, scanning = scanning,
             savedPlaylists = saved.playlists(), savedChannels = saved.channels(), showAll = showAll,
-            lastChannel = loadLastChannel(),
+            lastChannel = loadLastChannel(), recentChannels = history.get(),
         )
 
     private fun saveLastChannel(link: StreamLink) = runCatching {
@@ -1185,7 +1190,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun refreshDiscovery() {
         (_screen.value as? UiScreen.Discovery)?.let {
-            _screen.value = it.copy(savedPlaylists = saved.playlists(), savedChannels = saved.channels())
+            _screen.value = it.copy(savedPlaylists = saved.playlists(), savedChannels = saved.channels(), recentChannels = history.get())
         }
     }
 
