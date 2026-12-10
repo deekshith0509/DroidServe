@@ -10,6 +10,9 @@ import android.net.Network
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.*
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructTimeval
 import android.provider.DocumentsContract
 import android.util.Base64
 import android.util.Log
@@ -20,6 +23,8 @@ import java.io.*
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.util.Collections
 import java.util.concurrent.*
 import java.util.concurrent.atomic.AtomicInteger
@@ -119,11 +124,6 @@ class HttpServer(
 
     companion object {
         private const val TAG = "DroidServe"
-        private val CPU_COUNT    = Runtime.getRuntime().availableProcessors()
-        private val CORE_THREADS = maxOf(8, CPU_COUNT * 2)
-        private val MAX_THREADS  = maxOf(32, CPU_COUNT * 4)
-        private const val QUEUE_CAPACITY = 512
-        private const val KEEP_ALIVE_SEC = 30L
         private const val PIPE_BUFFER    = 2_097_152  // 2 MB pipe for ZIP streaming
         private const val COOKIE_NAME    = "ds_session"
 
@@ -225,24 +225,44 @@ class HttpServer(
     private val zipThreads: MutableSet<Thread> = Collections.synchronizedSet(mutableSetOf())
 
     private val executor = ThreadPoolExecutor(
-        CORE_THREADS, MAX_THREADS,
-        KEEP_ALIVE_SEC, TimeUnit.SECONDS,
-        LinkedBlockingQueue(QUEUE_CAPACITY),
+        128, 128, 30L, TimeUnit.SECONDS,
+        LinkedBlockingQueue(512),
         { r ->
             Thread(r, "ds-${threadIndex.incrementAndGet()}").apply {
                 isDaemon = true
                 priority = Thread.NORM_PRIORITY + 1
             }
         },
-        ThreadPoolExecutor.CallerRunsPolicy()
-    ).also {
-        it.allowCoreThreadTimeOut(false)
-        it.prestartAllCoreThreads()
-    }
+        ThreadPoolExecutor.AbortPolicy()
+    ).also { it.allowCoreThreadTimeOut(true) }
 
     init {
         runCatching { thumbCache.prune() }   // reclaim stale thumbnails once per server start
         runCatching { LinkStore.attach(File(context.filesDir, "links.tsv")) }   // load persisted stream links
+        // Write timeout on every accepted socket: NanoHTTPD only sets a read timeout,
+        // so a paused player / sleeping TV / dropped Wi-Fi can pin a worker until the
+        // kernel gives up (~15 min). SO_SNDTIMEO kills the write after 45 s so the
+        // player reconnects with a range request on resume.
+        setServerSocketFactory(object : NanoHTTPD.ServerSocketFactory {
+            override fun create(): ServerSocket {
+                return object : ServerSocket() {
+                    override fun accept(): Socket = super.accept().also { s ->
+                        runCatching {
+                            s.tcpNoDelay = true
+                            s.keepAlive = true
+                            ParcelFileDescriptor.fromSocket(s).use { pfd ->
+                                Os.setsockoptTimeval(
+                                    pfd.fileDescriptor,
+                                    OsConstants.SOL_SOCKET,
+                                    OsConstants.SO_SNDTIMEO,
+                                    StructTimeval.fromMillis(45000)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        })
         setAsyncRunner(object : AsyncRunner {
             private val running: MutableSet<ClientHandler> =
                 Collections.synchronizedSet(mutableSetOf())
@@ -262,7 +282,7 @@ class HttpServer(
                         finally { running.remove(clientHandler) }
                     }
                 } catch (_: RejectedExecutionException) {
-                    Log.w(TAG, "Pool saturated — dropping")
+                    Log.w(TAG, "Pool saturated — dropping (active=${executor.activeCount})")
                     try { clientHandler.close() } catch (_: Exception) {}
                 }
             }
