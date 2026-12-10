@@ -41,6 +41,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -403,11 +405,19 @@ fun ChannelPlayerScreen(
             }
             playerState == Player.STATE_BUFFERING ->
                 Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(color = DsColor.Amber, modifier = Modifier.size(48.dp))
+                    if (current.logo != null) {
+                        Thumb(current.logo, iconForLink(current.url),
+                            Modifier.size(64.dp).clip(RoundedCornerShape(12.dp)),
+                            fallbackTint = DsColor.Muted, iconSize = 32.dp, contentScale = ContentScale.Fit)
+                        Spacer(Modifier.height(16.dp))
+                    }
+                    CircularProgressIndicator(color = DsColor.Amber, modifier = Modifier.size(44.dp))
+                    Spacer(Modifier.height(10.dp))
+                    Text(current.label, style = DsType.Item, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     val pct = exo.bufferedPercentage
                     if (pct in 1..99) {
-                        Spacer(Modifier.height(6.dp))
-                        Text("$pct%", style = DsType.Caption)
+                        Spacer(Modifier.height(4.dp))
+                        Text("$pct%", style = DsType.Caption.copy(color = DsColor.Amber))
                     }
                 }
         }
@@ -421,12 +431,14 @@ fun ChannelPlayerScreen(
         }
 
         if ((infoVisible || state.overlayOpen) && !slept) {
-            ChannelInfoBar(state, Modifier.align(Alignment.BottomStart))
+            val isLive = exo.playbackState == Player.STATE_READY && exo.isCurrentMediaItemDynamic
+            ChannelInfoBar(state, isLive, Modifier.align(Alignment.BottomStart))
         }
 
         if (state.overlayOpen) {
             ChannelOverlay(state, overlayFocus, overlayCategory, overlayQuery, overlayCategoryFilter,
-                { overlayCategory = it }, { overlayQuery = it }, { overlayCategoryFilter = it }, onJump)
+                { overlayCategory = it }, { overlayQuery = it }, { overlayCategoryFilter = it },
+                onDismiss = { onOverlay(false) }, onJump)
         }
     }
 
@@ -523,35 +535,53 @@ private fun playerMenuActions(
 }
 
 @Composable
-private fun ChannelInfoBar(state: UiScreen.ChannelPlayer, modifier: Modifier) {
+private fun ChannelInfoBar(state: UiScreen.ChannelPlayer, isLive: Boolean, modifier: Modifier) {
     val ch = state.current
     val epg = state.epg
     Column(
-        modifier.fillMaxWidth().background(DsColor.Ink.copy(alpha = 0.82f)).padding(horizontal = 36.dp, vertical = 18.dp),
+        modifier.fillMaxWidth()
+            .background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color.Transparent, DsColor.Ink.copy(alpha = 0.95f))))
+            .padding(horizontal = 36.dp, vertical = 20.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("${state.index + 1}", style = DsType.Title.copy(color = DsColor.Amber))
+            // Channel number badge
+            Box(
+                Modifier.background(DsColor.Amber.copy(alpha = 0.18f), RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 4.dp),
+            ) { Text("${state.index + 1}", style = DsType.Title.copy(color = DsColor.Amber)) }
             Spacer(Modifier.width(14.dp))
             if (ch.logo != null) {
-                Thumb(ch.logo, iconForLink(ch.url), Modifier.size(34.dp).clip(RoundedCornerShape(6.dp)),
+                Thumb(ch.logo, iconForLink(ch.url), Modifier.size(36.dp).clip(RoundedCornerShape(8.dp)),
                     fallbackTint = DsColor.Muted, iconSize = 20.dp, contentScale = ContentScale.Fit)
                 Spacer(Modifier.width(12.dp))
             }
             Column(Modifier.weight(1f)) {
-                Text(ch.label, style = DsType.Title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(ch.label, style = DsType.Title, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    if (isLive) {
+                        Spacer(Modifier.width(10.dp))
+                        Box(Modifier.background(DsColor.Coral.copy(alpha = 0.85f), RoundedCornerShape(4.dp)).padding(horizontal = 7.dp, vertical = 3.dp)) {
+                            Text("LIVE", style = DsType.Caption.copy(color = Color.White))
+                        }
+                    }
+                }
                 val sub = when {
-                    epg?.now != null -> "Now: ${epg.now}" + (epg.next?.let { "   ·   Next: $it" } ?: "")
+                    epg?.now != null -> "Now: ${epg.now}" + (epg.next?.let { "  ·  Next: $it" } ?: "")
                     ch.group != null -> ch.group
                     else -> "Channel ${state.index + 1} of ${state.channels.size}"
                 }
                 Text(sub, style = DsType.Meta, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            Text("OK list · ↑↓ zap · → last · ☰ menu", style = DsType.Caption)
+            Spacer(Modifier.width(16.dp))
+            Text("▲▼ zap  OK list  → last  ☰ menu", style = DsType.Caption.copy(color = DsColor.Muted))
         }
         epg?.progress(System.currentTimeMillis())?.let { p ->
-            Spacer(Modifier.height(8.dp))
-            Box(Modifier.fillMaxWidth().height(3.dp).background(DsColor.Line)) {
+            Spacer(Modifier.height(10.dp))
+            Box(Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)).background(DsColor.Line)) {
                 Box(Modifier.fillMaxWidth(p).height(3.dp).background(DsColor.Amber))
+            }
+            epg.next?.let { next ->
+                Spacer(Modifier.height(4.dp))
+                Text("Up next: $next", style = DsType.Caption.copy(color = DsColor.Muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -567,10 +597,14 @@ private fun ChannelOverlay(
     onCategoryChange: (String?) -> Unit,
     onQueryChange: (String) -> Unit,
     onCategoryFilterChange: (String) -> Unit,
+    onDismiss: () -> Unit,
     onJump: (Int) -> Unit,
 ) {
     val searchFocus = remember { FocusRequester() }
     val groupSearchFocus = remember { FocusRequester() }
+    // Track text-field focus so Back routes to list instead of dismissing overlay entirely.
+    var searchHasFocus by remember { mutableStateOf(false) }
+    var groupFilterHasFocus by remember { mutableStateOf(false) }
     val categories = remember(state.channels) { state.channels.mapNotNull { it.group }.distinct().sorted() }
     val f = query.trim().lowercase()
     val filtered = remember(state.channels, category, f) {
@@ -579,30 +613,63 @@ private fun ChannelOverlay(
         }
     }
     val focusRow = filtered.indexOfFirst { it.index == state.index }.let { if (it >= 0) it else 0 }
-    // initialFirstVisibleItemIndex avoids the scroll-from-top flash on first render.
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = focusRow.coerceAtLeast(0))
     LaunchedEffect(category, f) {
         if (category != null || f.isNotEmpty()) runCatching { listState.scrollToItem(0) }
         else runCatching { listState.scrollToItem(focusRow.coerceAtLeast(0)) }
     }
-    // For large playlists with many groups, filter visible category chips to avoid scrolling through 300+.
     val visibleCategories = remember(categories, categoryFilter) {
         if (categoryFilter.isBlank()) categories
         else categories.filter { it.lowercase().contains(categoryFilter.trim().lowercase()) }
     }
 
-    Box(Modifier.fillMaxHeight().width(420.dp).background(DsColor.Ink.copy(alpha = 0.96f))) {
-        Column(Modifier.fillMaxSize().padding(16.dp)) {
-            DsTextField(query, { onQueryChange(it) }, "Search channels…", Modifier.fillMaxWidth().focusRequester(searchFocus).focusProperties { down = if (categories.size > 25) groupSearchFocus else firstFocus })
-            Spacer(Modifier.height(6.dp))
-            Text("◄ Search    ·    ▼ List", style = DsType.Caption)
+    Box(
+        Modifier
+            .fillMaxHeight()
+            .width(440.dp)
+            .background(DsColor.Ink.copy(alpha = 0.97f))
+            .onPreviewKeyEvent { e ->
+                if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                if (e.nativeKeyEvent.keyCode == android.view.KeyEvent.KEYCODE_BACK) {
+                    // Back from a text field returns focus to the channel list (keeps overlay open).
+                    // Back from the channel list dismisses the overlay.
+                    if (searchHasFocus || groupFilterHasFocus) runCatching { firstFocus.requestFocus() }
+                    else onDismiss()
+                    true
+                } else false
+            },
+    ) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 14.dp)) {
+            // Header: active group name + visible channel count
+            val countLabel = when {
+                query.isNotBlank() -> "${filtered.size} match${if (filtered.size != 1) "es" else ""}"
+                category != null -> "${filtered.size} channels"
+                else -> "${state.channels.size} channels"
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(category ?: "All Channels", style = DsType.Section,
+                    modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.width(8.dp))
+                Text(countLabel, style = DsType.Caption.copy(color = DsColor.Amber))
+            }
+            Spacer(Modifier.height(10.dp))
+            DsTextField(query, { onQueryChange(it) }, "Search channels…",
+                Modifier
+                    .fillMaxWidth()
+                    .focusRequester(searchFocus)
+                    .focusProperties { down = if (categories.size > 25) groupSearchFocus else firstFocus }
+                    .onFocusChanged { searchHasFocus = it.hasFocus })
+            Spacer(Modifier.height(4.dp))
+            Text("Back → list  ▼ / D-pad → channels", style = DsType.Caption.copy(color = DsColor.Muted))
             if (categories.isNotEmpty()) {
                 Spacer(Modifier.height(10.dp))
-                // When there are many groups (e.g. index.m3u has 300+ countries), show a filter
-                // field above the chip row so the user can type "India" instead of scrolling past 299 chips.
                 if (categories.size > 25) {
-                    DsTextField(categoryFilter, { onCategoryFilterChange(it) }, "Filter groups…",
-                        Modifier.fillMaxWidth().focusRequester(groupSearchFocus).focusProperties { down = firstFocus })
+                    DsTextField(categoryFilter, { onCategoryFilterChange(it) }, "Filter groups (e.g. India)…",
+                        Modifier
+                            .fillMaxWidth()
+                            .focusRequester(groupSearchFocus)
+                            .focusProperties { down = firstFocus }
+                            .onFocusChanged { groupFilterHasFocus = it.hasFocus })
                     Spacer(Modifier.height(6.dp))
                 }
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -615,37 +682,52 @@ private fun ChannelOverlay(
             }
             Spacer(Modifier.height(10.dp))
             if (filtered.isEmpty()) {
-                Text("No channels match", style = DsType.Meta)
+                Text("No channels match", style = DsType.Meta.copy(color = DsColor.Muted))
             } else {
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    contentPadding = PaddingValues(vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    contentPadding = PaddingValues(vertical = 4.dp),
                 ) {
                     items(filtered.size, key = { filtered[it].value.id }) { r ->
                         val gi = filtered[r].index
                         val ch = filtered[r].value
-                        val mod = Modifier.focusProperties { left = searchFocus }
+                        val isPlaying = gi == state.index
+                        val mod = Modifier
+                            .focusProperties { left = searchFocus }
                             .then(if (r == focusRow) Modifier.focusRequester(firstFocus) else Modifier)
                         FocusRow(onClick = { onJump(gi) }, modifier = mod) { focused ->
-                            Text("${gi + 1}", style = DsType.Caption.copy(color = if (gi == state.index) DsColor.Amber else DsColor.Muted),
-                                modifier = Modifier.width(34.dp))
+                            // Amber left strip = currently playing channel
+                            Box(
+                                Modifier
+                                    .width(3.dp)
+                                    .height(30.dp)
+                                    .background(if (isPlaying) DsColor.Amber else Color.Transparent, RoundedCornerShape(2.dp))
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("${gi + 1}",
+                                style = DsType.Caption.copy(color = if (isPlaying) DsColor.Amber else DsColor.Muted),
+                                modifier = Modifier.width(32.dp))
                             if (ch.logo != null) {
-                                Thumb(ch.logo, iconForLink(ch.url), Modifier.size(32.dp).clip(RoundedCornerShape(6.dp)),
-                                    fallbackTint = if (focused) DsColor.Amber else DsColor.Muted, iconSize = 18.dp, contentScale = ContentScale.Fit)
+                                Thumb(ch.logo, iconForLink(ch.url), Modifier.size(30.dp).clip(RoundedCornerShape(6.dp)),
+                                    fallbackTint = if (focused || isPlaying) DsColor.Amber else DsColor.Muted,
+                                    iconSize = 18.dp, contentScale = ContentScale.Fit)
                             } else {
-                                DsIcon(iconForLink(ch.url), tint = if (focused) DsColor.Amber else DsColor.Muted, size = 22.dp)
+                                DsIcon(iconForLink(ch.url),
+                                    tint = if (focused || isPlaying) DsColor.Amber else DsColor.Muted, size = 20.dp)
                             }
-                            Spacer(Modifier.width(12.dp))
-                            Text(ch.label, style = DsType.Item, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                            if (gi == state.index) DsIcon(DsIcons.Play, tint = DsColor.Amber, size = 16.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text(ch.label,
+                                style = if (isPlaying) DsType.Item.copy(color = DsColor.Amber) else DsType.Item,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                         }
                     }
                 }
             }
         }
     }
+
     InitialFocus(firstFocus, enabled = filtered.isNotEmpty(), state.index, category)
 }
 
