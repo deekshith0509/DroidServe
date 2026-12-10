@@ -306,7 +306,7 @@ class HttpServer(
                     }
                 } catch (e: RejectedExecutionException) {
                     poolRejectedCount++
-                    Log.w(TAG, "Pool saturated — dropping (active=${executor.activeCount}, rejected=$poolRejectedCount)")
+                    Log.w(TAG, "Pool saturated — dropping (active=${executor.activeCount}, rejected=$poolRejectedCount, peak=$poolPeakActive)")
                     try { clientHandler.close() } catch (_: Exception) {}
                 }
             }
@@ -921,11 +921,7 @@ class HttpServer(
             port = ServerStateHolder.port.value,
             device = "${Build.MANUFACTURER} ${Build.MODEL}",
             auth = authNeeded(),
-            tokenQuery = tokQ,
-            poolActive = executor.activeCount,
-            poolRejected = poolRejectedCount,
-            poolPeak = poolPeakActive,
-            poolQueueSize = executor.queue.size()
+            tokenQuery = tokQ
         ))
 
     private fun apiListResponse(entries: List<FileEntry>, urlPath: String, tokQ: String): Response {

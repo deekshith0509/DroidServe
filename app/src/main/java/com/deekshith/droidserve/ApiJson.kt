@@ -42,11 +42,7 @@ object ApiJson {
         device: String,
         auth: Boolean,
         tokenQuery: String,
-        apiVersion: Int = 1,
-        poolActive: Int = 0,
-        poolRejected: Long = 0,
-        poolPeak: Int = 0,
-        poolQueueSize: Int = 0
+        apiVersion: Int = 1
     ): String = buildString {
         append('{')
         append("\"name\":\"").append(escape(name)).append("\",")
@@ -55,13 +51,7 @@ object ApiJson {
         append("\"device\":\"").append(escape(device)).append("\",")
         append("\"auth\":").append(auth).append(',')
         append("\"tokenQuery\":\"").append(escape(tokenQuery)).append("\",")
-        append("\"apiVersion\":").append(apiVersion).append(',')
-        append("\"pool\":{")
-        append("\"active\":").append(poolActive).append(',')
-        append("\"rejected\":").append(poolRejected).append(',')
-        append("\"peak\":").append(poolPeak).append(',')
-        append("\"queueSize\":").append(poolQueueSize)
-        append('}')
+        append("\"apiVersion\":").append(apiVersion)
         append('}')
     }
 
