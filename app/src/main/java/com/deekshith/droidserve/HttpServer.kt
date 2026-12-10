@@ -109,14 +109,7 @@ data class ServerOptions(
     val maxUploadBytes: Long = 0L,              // 0 = unbounded; else per-file cap (declared length rejected early)
     val overwritePolicy: OverwritePolicy = OverwritePolicy.SUFFIX,
     // Glob patterns for entries to hide in listings regardless of showHidden (e.g. ".DS_Store", "Thumbs.db").
-    val hiddenPatterns: List<String> = emptyList(),
-    // ── Thread pool tuning (production: size to concurrent clients + long-poll overhead) ──
-    val requestPoolSize: Int = 128,          // fixed core=max pool; AbortPolicy on saturation
-    val requestQueueCapacity: Int = 512,     // requests queued when all workers busy
-    // ── Socket timeouts (ms). NanoHTTPD only sets read timeout; we add write + connect. ──
-    val socketConnectTimeoutMs: Int = 5_000, // TCP connect timeout
-    val socketReadTimeoutMs: Int = 30_000,   // read idle timeout
-    val socketWriteTimeoutMs: Int = 45_000,  // write idle timeout — kills paused-player stalls
+    val hiddenPatterns: List<String> = emptyList()
 )
 
 // ============================================================================
@@ -231,14 +224,9 @@ class HttpServer(
     // and holding resources after the server is "stopped".
     private val zipThreads: MutableSet<Thread> = Collections.synchronizedSet(mutableSetOf())
 
-    // ── Executor metrics (for observability & pool-saturation diagnostics) ──
-    @Volatile private var poolRejectedCount = 0L
-    @Volatile private var poolPeakActive = 0
-
     private val executor = ThreadPoolExecutor(
-        options.requestPoolSize, options.requestPoolSize,
-        30L, TimeUnit.SECONDS,
-        LinkedBlockingQueue(options.requestQueueCapacity),
+        128, 128, 30L, TimeUnit.SECONDS,
+        LinkedBlockingQueue(512),
         { r ->
             Thread(r, "ds-${threadIndex.incrementAndGet()}").apply {
                 isDaemon = true
@@ -253,12 +241,8 @@ class HttpServer(
         runCatching { LinkStore.attach(File(context.filesDir, "links.tsv")) }   // load persisted stream links
         // Write timeout on every accepted socket: NanoHTTPD only sets a read timeout,
         // so a paused player / sleeping TV / dropped Wi-Fi can pin a worker until the
-        // kernel gives up (~15 min). SO_SNDTIMEO kills the write after
-        // socketWriteTimeoutMs so the player reconnects with a range request on resume.
-        //
-        // ParcelFileDescriptor.fromSocket() duplicates the socket's fd; closing the dup
-        // (via .use) does NOT close the original socket. Socket options set on the dup
-        // apply to the shared underlying socket, so SO_SNDTIMEO persists after .use exits.
+        // kernel gives up (~15 min). SO_SNDTIMEO kills the write after 45 s so the
+        // player reconnects with a range request on resume.
         setServerSocketFactory(object : NanoHTTPD.ServerSocketFactory {
             override fun create(): ServerSocket {
                 return object : ServerSocket() {
@@ -266,14 +250,12 @@ class HttpServer(
                         runCatching {
                             s.tcpNoDelay = true
                             s.keepAlive = true
-                            s.connectTimeout = options.socketConnectTimeoutMs
-                            s.soTimeout = options.socketReadTimeoutMs
                             ParcelFileDescriptor.fromSocket(s).use { pfd ->
                                 Os.setsockoptTimeval(
                                     pfd.fileDescriptor,
                                     OsConstants.SOL_SOCKET,
                                     OsConstants.SO_SNDTIMEO,
-                                    StructTimeval.fromMillis(options.socketWriteTimeoutMs.toLong())
+                                    StructTimeval.fromMillis(45000)
                                 )
                             }
                         }
@@ -296,17 +278,11 @@ class HttpServer(
                 try {
                     executor.execute {
                         running.add(clientHandler)
-                        try {
-                            clientHandler.run()
-                            // Track peak active count for observability
-                            poolPeakActive = maxOf(poolPeakActive, executor.activeCount)
-                        } finally {
-                            running.remove(clientHandler)
-                        }
+                        try { clientHandler.run() }
+                        finally { running.remove(clientHandler) }
                     }
-                } catch (e: RejectedExecutionException) {
-                    poolRejectedCount++
-                    Log.w(TAG, "Pool saturated — dropping (active=${executor.activeCount}, rejected=$poolRejectedCount, peak=$poolPeakActive)")
+                } catch (_: RejectedExecutionException) {
+                    Log.w(TAG, "Pool saturated — dropping (active=${executor.activeCount})")
                     try { clientHandler.close() } catch (_: Exception) {}
                 }
             }
