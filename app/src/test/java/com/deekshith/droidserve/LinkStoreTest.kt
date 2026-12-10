@@ -130,7 +130,8 @@ class LinkStoreTest {
         assertTrue(list.all { it.group == "My IPTV" })
         val arr = JSONObject(ApiJson.links(v, list)).getJSONArray("links")
         assertEquals("My IPTV", arr.getJSONObject(0).getString("group"))
-        assertEquals("http://logo/3.png", arr.getJSONObject(0).getString("logo"))  // newest-first
+        // Original M3U order: first channel first.
+        assertEquals("http://logo/1.png", arr.getJSONObject(0).getString("logo"))
     }
 
     @Test fun addBatch_carriesHeadersAndEpgFields_throughJsonAndPersistence() {
