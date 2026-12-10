@@ -93,7 +93,7 @@ class MainActivity : ComponentActivity() {
                             is UiScreen.AlbumSongs -> AlbumSongsScreen(s, vm::playSong)
                             is UiScreen.Links -> LinksScreen(s, vm::onLinkClick, vm::openLinkGroup, vm::saveLinkGroupToHome, vm::saveChannelToHome, vm::removeSavedPlaylist, vm::removeSavedChannel, vm::isGroupSaved, vm::isChannelSaved, vm::playLinkInVlc, vm::openLinkExternally, vm::copyLinkUrl)
                             is UiScreen.LinkGroup -> LinkGroupScreen(s, vm::onLinkClick, vm::saveLinkGroupToHome, vm::saveChannelToHome, vm::removeSavedPlaylist, vm::removeSavedChannel, vm::isGroupSaved, vm::isChannelSaved, vm::playLinkInVlc, vm::openLinkExternally, vm::copyLinkUrl)
-                            is UiScreen.ChannelPlayer -> ChannelPlayerScreen(s, vm::channelPrev, vm::channelNext, vm::jumpToChannel, vm::setChannelOverlay, vm::pushZapDigit, vm::openCurrentExternally, vm::previousChannel, vm::saveCurrentPlayerToHome, vm::openEpgGuide, vm::playCurrentInVlc, vm::playAllInVlc, vm.vlcInstalled)
+                            is UiScreen.ChannelPlayer -> ChannelPlayerScreen(s, vm.exoPlayer, vm::getPlaybackPosition, vm::savePlaybackPosition, vm::channelPrev, vm::channelNext, vm::jumpToChannel, vm::setChannelOverlay, vm::pushZapDigit, vm::openCurrentExternally, vm::previousChannel, vm::saveCurrentPlayerToHome, vm::openEpgGuide, vm::playCurrentInVlc, vm::playAllInVlc, vm.vlcInstalled)
                             is UiScreen.Catalog -> DiscoverScreen(s, vm::selectCatalogTab, vm::loadBundle)
                             is UiScreen.EpgGuide -> EpgGuideScreen(s, vm::pickGuideChannel)
                         }
@@ -126,7 +126,7 @@ class MainActivity : ComponentActivity() {
                 putExtra("subs.name", arrayOf("Subtitles"))
             }
             if (req.resumeMs > 0) {
-                putExtra("position", req.resumeMs.toLong())       // VLC
+                putExtra("position", req.resumeMs)                 // VLC
                 putExtra("return_result", true)                   // MX: ask it to report back
             } else if (isVideo) {
                 putExtra("return_result", true)
@@ -183,12 +183,12 @@ class MainActivity : ComponentActivity() {
         val url = lastVideoUrl ?: return
         val pos = data?.let {
             when {
-                it.hasExtra("extra_position") -> it.getLongExtra("extra_position", 0).toInt()  // MX
-                it.hasExtra("position") -> it.getLongExtra("position", 0).toInt()               // VLC
-                else -> -1
+                it.hasExtra("extra_position") -> it.getLongExtra("extra_position", 0L)  // MX
+                it.hasExtra("position") -> it.getLongExtra("position", 0L)               // VLC
+                else -> -1L
             }
-        } ?: -1
-        if (pos >= 0) vm.recordPlaybackPosition(url, pos)
+        } ?: -1L
+        if (pos >= 0L) vm.recordPlaybackPosition(url, pos)
     }
 
     @Deprecated("Deprecated in Java")

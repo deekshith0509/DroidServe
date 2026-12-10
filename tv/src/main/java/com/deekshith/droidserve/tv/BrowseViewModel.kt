@@ -1,8 +1,14 @@
 package com.deekshith.droidserve.tv
 
 import android.app.Application
+import androidx.annotation.OptIn
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.ExoPlayer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -37,7 +43,7 @@ data class OpenRequest(
     val mime: String,
     val subUrl: String? = null,
     /** Resume position in ms to hand the external player, or 0 to start from the beginning. */
-    val resumeMs: Int = 0,
+    val resumeMs: Long = 0L,
     /** Always show the "Open with" chooser (used for pasted links so the user picks their player). */
     val forceChooser: Boolean = false
 )
@@ -257,6 +263,26 @@ sealed interface UiScreen {
 }
 
 class BrowseViewModel(app: Application) : AndroidViewModel(app) {
+
+    @OptIn(UnstableApi::class)
+    val exoPlayer: ExoPlayer = run {
+        val attrs = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 30_000, 2_500, 2_500)
+            .build()
+        ExoPlayer.Builder(app)
+            .setAudioAttributes(attrs, true)
+            .setHandleAudioBecomingNoisy(true)
+            .setLoadControl(loadControl)
+            .build()
+            .apply {
+                playWhenReady = true
+                setWakeMode(C.WAKE_MODE_NETWORK)
+            }
+    }
 
     private val discovery = ServerDiscovery(app)
     private val scanner = SubnetScanner(app)
@@ -771,7 +797,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         _screen.value = s.copy(numberInput = (s.numberInput + d).takeLast(4))
         zapJob?.cancel()
         zapJob = viewModelScope.launch {
-            kotlinx.coroutines.delay(1300)
+            kotlinx.coroutines.delay(1800)
             val cur = _screen.value as? UiScreen.ChannelPlayer ?: return@launch
             val n = cur.numberInput.toIntOrNull()
             _screen.value = cur.copy(numberInput = "")
@@ -857,7 +883,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Pick a channel from the guide — return to the player on that channel. */
     fun pickGuideChannel(index: Int) {
-        val p = guidePlayer ?: return
+        val p = (_screen.value as? UiScreen.ChannelPlayer) ?: guidePlayer ?: return
         if (index !in p.channels.indices) return
         _screen.value = p.copy(index = index, epg = null, overlayOpen = false, numberInput = "", prevIndex = p.index)
         loadEpg(p.channels[index]); reportNowPlaying()
@@ -1036,9 +1062,13 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
      * Activity when the player returns a result (VLC/MX report extra_position / position in ms).
      * A non-positive value means "start over".
      */
-    fun recordPlaybackPosition(url: String, positionMs: Int) {
+    fun recordPlaybackPosition(url: String, positionMs: Long) {
         if (positionMs > 0) playback.save(url, positionMs) else playback.clear(url)
     }
+
+    fun getPlaybackPosition(url: String): Long = playback.get(url)
+
+    fun savePlaybackPosition(url: String, positionMs: Long) = playback.save(url, positionMs)
 
     // ── Audio player controls ─────────────────────────────────────────────
     fun audioNext() {
@@ -1248,6 +1278,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         browseJob?.cancel()
         scanJob?.cancel()
         lastApkFile?.delete()
+        exoPlayer.release()
         super.onCleared()
     }
 }

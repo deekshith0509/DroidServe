@@ -41,7 +41,7 @@ object TvPlaylist {
                 }
                 line.startsWith("#") -> {}
                 else -> {
-                    out.add(StreamLink("c${n}_${line.hashCode()}", line, title ?: line.take(60),
+                    out.add(StreamLink("c$n", line, title ?: line.take(60),
                         System.currentTimeMillis(), true, group, logo, tvgId, ua, ref, tvgUrl))
                     n++; title = null; group = null; logo = null; tvgId = null; ua = null; ref = null
                 }

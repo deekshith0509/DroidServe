@@ -34,7 +34,7 @@ object StreamResolver {
                     ctype.startsWith("video/") || ctype.startsWith("audio/") || ctype.contains("dash+xml") ->
                         Outcome.Single(url, null, true)
                     ctype.contains("html") || ctype.contains("xml") || ctype.isEmpty() -> {
-                        val body = readCapped(conn.inputStream, MAX_M3U)
+                        val body = readCapped(conn.inputStream, MAX_HTML)
                         if (LinkClassifier.looksLikeM3u(body)) classifyM3u(url, body, maxEntries)
                         else {
                             val media = extractMediaUrl(body, url)
@@ -187,14 +187,25 @@ object StreamResolver {
         }
     } catch (_: Exception) { raw }
 
-    private fun open(url: String): HttpURLConnection =
-        (URL(url).openConnection() as HttpURLConnection).apply {
-            instanceFollowRedirects = true
+    private fun open(url: String, hops: Int = 0): HttpURLConnection {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = false
             connectTimeout = 6000
             readTimeout = 8000
             setRequestProperty("User-Agent", "Mozilla/5.0 (Android) DroidServe")
             setRequestProperty("Accept", "text/html,*/*")
         }
+        if (hops >= 5) return conn
+        val code = try { conn.responseCode } catch (_: Exception) { return conn }
+        if (code in 301..308) {
+            val loc = conn.getHeaderField("Location")?.let {
+                if (it.startsWith("http")) it else try { URL(URL(url), it).toString() } catch (_: Exception) { null }
+            }
+            conn.disconnect()
+            if (!loc.isNullOrEmpty()) return open(loc, hops + 1)
+        }
+        return conn
+    }
 
     private fun readCapped(input: java.io.InputStream, max: Int): String {
         val out = java.io.ByteArrayOutputStream(minOf(max, 64 * 1024))
@@ -211,13 +222,20 @@ object StreamResolver {
 
     private fun probePlayable(candidate: String, pageUrl: String): Boolean = try {
         val origin = try { java.net.URL(pageUrl).let { it.protocol + "://" + it.host } } catch (_: Exception) { "" }
-        val conn = open(candidate)
-        conn.requestMethod = "GET"
-        conn.setRequestProperty("Range", "bytes=0-1023")
-        if (origin.isNotEmpty()) conn.setRequestProperty("Referer", pageUrl)
-        val code = conn.responseCode
-        val ctype = (conn.contentType ?: "").lowercase()
-        conn.disconnect()
+        fun probe(method: String): Pair<Int, String> {
+            val conn = open(candidate)
+            conn.requestMethod = method
+            if (method == "GET") conn.setRequestProperty("Range", "bytes=0-1023")
+            if (origin.isNotEmpty()) conn.setRequestProperty("Referer", pageUrl)
+            val code = conn.responseCode
+            val ctype = (conn.contentType ?: "").lowercase()
+            conn.disconnect()
+            return code to ctype
+        }
+        val (code, ctype) = try {
+            val r = probe("HEAD")
+            if (r.first in listOf(405, 501)) probe("GET") else r
+        } catch (_: Exception) { probe("GET") }
         code in 200..206 && (ctype.contains("video") || ctype.contains("audio") || ctype.contains("mpegurl") || ctype.contains("dash") || ctype.contains("octet-stream"))
     } catch (_: Exception) { false }
 

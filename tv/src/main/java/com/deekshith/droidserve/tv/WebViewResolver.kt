@@ -27,13 +27,15 @@ object WebViewResolver {
                 val webView = WebView(context)
                 var finished = false
                 var found: String? = null
+                var fallbackRunnable: Runnable? = null
+                val handler = Handler(Looper.getMainLooper())
                 fun finish(result: String?) {
                     if (finished) return
                     finished = true
+                    fallbackRunnable?.let { handler.removeCallbacks(it) }
                     try { webView.stopLoading(); webView.destroy() } catch (_: Exception) { }
                     cont.resume(result)
                 }
-                val handler = Handler(Looper.getMainLooper())
                 val client = object : WebViewClient() {
                     override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                         val u = request?.url?.toString()
@@ -63,7 +65,9 @@ object WebViewResolver {
                 webView.settings.javaScriptEnabled = true
                 webView.settings.domStorageEnabled = true
                 webView.loadUrl(pageUrl)
-                handler.postDelayed({ finish(found) }, timeoutMs + 2000)
+                val fb = Runnable { finish(found) }
+                fallbackRunnable = fb
+                handler.postDelayed(fb, timeoutMs + 2000)
             }
         }
 }

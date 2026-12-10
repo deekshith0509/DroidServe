@@ -20,6 +20,7 @@ object VlcLauncher {
     fun launch(context: Context, channels: List<StreamLink>): Boolean {
         if (channels.isEmpty()) return false
         val dir = File(context.cacheDir, "vlc").apply { mkdirs() }
+        dir.listFiles()?.forEach { it.delete() }
         val file = File(dir, "playlist_${System.currentTimeMillis()}.m3u")
         file.writeText(TvPlaylist.export(channels))
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)

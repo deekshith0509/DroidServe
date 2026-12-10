@@ -1,5 +1,6 @@
 package com.deekshith.droidserve.tv
 
+import android.os.SystemClock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -39,39 +40,50 @@ object Epg {
     private const val MAX_BYTES = 16 * 1024 * 1024   // cap a guide download; XMLTV dumps can be huge
     private const val MAX_PROGRAMMES = 40_000         // bound memory on a low-RAM TV
 
-    // Parsed-and-filtered programmes per (guide URL + channel set), with the wall-clock time fetched.
-    // A null value marks a URL we already failed on (not refetched while flipping channels); any entry
-    // is re-fetched after CACHE_TTL_MS so a long-running session eventually picks up a newer guide.
+    // Parsed-and-filtered programmes per (guide URL + channel set), pre-grouped by channelId so
+    // nowNextFor() is O(1) lookup instead of a full-list scan on every channel-flip.
+    // A null value marks a URL we already failed on. TTL uses elapsedRealtime() (monotonic, not
+    // affected by wall-clock adjustments or Doze mode skewing System.currentTimeMillis()).
     private const val CACHE_TTL_MS = 4 * 60 * 60 * 1000L
-    private val cache = HashMap<String, Pair<Long, List<Programme>?>>()
+    private val cache = HashMap<String, Pair<Long, Map<String, List<Programme>>?>>()
     private val lock = Mutex()
 
     /** now/next for [channelId] from [guideUrl], restricted to [wantedIds]. Null on any failure. */
     suspend fun nowNextFor(guideUrl: String, channelId: String, wantedIds: Set<String>, atMs: Long = System.currentTimeMillis()): EpgNowNext? {
-        val progs = programmes(guideUrl, wantedIds) ?: return null
-        val nn = nowNext(progs, channelId, atMs)
+        val grouped = programmes(guideUrl, wantedIds) ?: return null
+        val progs = grouped[channelId] ?: return null
+        val nn = nowNextSorted(progs, atMs)
         return if (nn.hasData) nn else null
     }
 
-    private suspend fun programmes(guideUrl: String, wantedIds: Set<String>): List<Programme>? {
+    internal suspend fun programmes(guideUrl: String, wantedIds: Set<String>): Map<String, List<Programme>>? {
         // Key by URL *and* the wanted set: two playlists can share one guide URL but filter to
         // different channels, so caching under the bare URL starves whichever opens second of its EPG.
         val key = guideUrl + "#" + wantedIds.sorted().hashCode()
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         lock.withLock {
             cache[key]?.let { (at, v) ->
                 val ttl = if (v != null) CACHE_TTL_MS else 5 * 60 * 1000L
                 if (now - at < ttl) return v
             }
         }
-        val parsed = withContext(Dispatchers.IO) {
+        val grouped = withContext(Dispatchers.IO) {
             runCatching {
                 val text = fetch(guideUrl)
-                parse(text, wantedIds, MAX_PROGRAMMES)
+                val list = parse(text, wantedIds, MAX_PROGRAMMES)
+                list.groupBy { it.channelId }.mapValues { (_, v) -> v.sortedBy { it.startMs } }
             }.getOrNull()
         }
-        if (parsed != null) lock.withLock { cache[key] = now to parsed }
-        return parsed
+        if (grouped != null) lock.withLock { cache[key] = now to grouped }
+        return grouped
+    }
+
+    /** Fast now/next for a pre-sorted, pre-filtered channel list. */
+    private fun nowNextSorted(progs: List<Programme>, atMs: Long): EpgNowNext {
+        val now = progs.firstOrNull { atMs >= it.startMs && atMs < it.stopMs }
+        val next = if (now != null) progs.firstOrNull { it.startMs >= now.stopMs }
+        else progs.firstOrNull { it.startMs > atMs }
+        return EpgNowNext(now?.title, next?.title, now?.startMs ?: 0L, now?.stopMs ?: 0L)
     }
 
     private fun fetch(guideUrl: String): String {

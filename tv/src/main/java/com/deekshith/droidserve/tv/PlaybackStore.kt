@@ -39,13 +39,13 @@ class PlaybackStore(context: Context) {
     private fun key(url: String): String = url.substringBefore('?')
 
     /** Save a resume position. Positions under 3s are treated as "start over" and cleared. */
-    fun save(url: String, positionMs: Int) {
-        if (positionMs < 3_000) { clear(url); return }
-        prefs.edit().putInt(key(url), positionMs).apply()
+    fun save(url: String, positionMs: Long) {
+        if (positionMs < 3_000L) { clear(url); return }
+        prefs.edit().putLong(key(url), positionMs).apply()
     }
 
     /** Last saved position in ms for this video, or 0 if none. */
-    fun get(url: String): Int = prefs.getInt(key(url), 0)
+    fun get(url: String): Long = prefs.getLong(key(url), 0L)
 
     fun clear(url: String) { prefs.edit().remove(key(url)).apply() }
 }

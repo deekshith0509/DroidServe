@@ -1,7 +1,6 @@
 package com.deekshith.droidserve.tv.ui.screens
 
-import android.os.Handler
-import android.os.Looper
+import android.os.Build
 import android.view.KeyEvent
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
@@ -31,6 +30,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -85,22 +85,39 @@ import kotlinx.coroutines.delay
 private const val DEFAULT_UA = "Mozilla/5.0 (Linux; Android TV) DroidServe/ExoPlayer"
 private const val MAX_RETRIES = 3
 // A stream must play this long before a later drop re-earns a full retry budget; without it a
-// stream that flaps READY↔error resets the counter forever and the player reconnects endlessly.
+// stream that flaps READY<->error resets the counter forever and the player reconnects endlessly.
 private const val STABLE_MS = 15_000L
 
+// ISO 639-2 -> ISO 639-1 for correct Locale.forLanguageTag() normalization.
+private val ISO639_2_TO_1 = mapOf(
+    "hin" to "hi", "eng" to "en", "tel" to "te", "tam" to "ta", "kan" to "kn",
+    "mal" to "ml", "ben" to "bn", "mar" to "mr", "guj" to "gu", "urd" to "ur",
+    "pan" to "pa", "ori" to "or", "fra" to "fr", "deu" to "de", "spa" to "es",
+    "jpn" to "ja", "kor" to "ko", "zho" to "zh", "ara" to "ar", "rus" to "ru"
+)
+
+private fun normalizeIso639(code: String): String {
+    val c = code.trim().lowercase()
+    return ISO639_2_TO_1[c.take(3)] ?: if (c.length <= 2) c else c.take(2)
+}
+
 /**
- * Full-screen native IPTV player. One long-lived ExoPlayer plays the current channel; flipping
- * channels swaps the media source (no recreate → instant zap, flat RAM).
+ * Full-screen native IPTV player. ExoPlayer lives in BrowseViewModel so channel-flip navigation
+ * (player -> EPG guide -> player) doesn't restart playback. One long-lived ExoPlayer plays the
+ * current channel; flipping channels swaps the media source (no recreate -> instant zap, flat RAM).
  *
- * Remote: **↑/↓** flip channels · **OK/←** channel-list overlay (category tabs + search) ·
- * **→** last channel · **digits** zap · **MENU** audio/subtitle track · video fit · sleep timer ·
- * open externally. Per-channel User-Agent/Referer are set on the data source so header-gated IPTV
- * plays; dropped streams auto-reconnect; an optional now/next EPG bar shows when a guide exists.
+ * Remote: **up/down** flip channels * **OK/left** channel-list overlay * **right** last channel *
+ * **digits** zap * **MENU** audio/subtitle/speed/fit/sleep * per-channel User-Agent/Referer on
+ * the data source; dropped streams auto-reconnect with exponential backoff; EPG bar shows
+ * now/next when a guide exists.
  */
 @OptIn(UnstableApi::class)
 @Composable
 fun ChannelPlayerScreen(
     state: UiScreen.ChannelPlayer,
+    exo: ExoPlayer,
+    getPlaybackPosition: (String) -> Long,
+    savePlaybackPosition: (String, Long) -> Unit,
     onPrev: () -> Unit,
     onNext: () -> Unit,
     onJump: (Int) -> Unit,
@@ -117,12 +134,12 @@ fun ChannelPlayerScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    val exo = remember { ExoPlayer.Builder(context).build().apply { playWhenReady = true } }
-    val handler = remember { Handler(Looper.getMainLooper()) }
     var playerState by remember { mutableIntStateOf(Player.STATE_IDLE) }
     var failed by remember { mutableStateOf(false) }
     var reconnectAttempt by remember { mutableIntStateOf(0) }
+    var retryPositionMs by remember { mutableLongStateOf(0L) }
     val lastReadyAt = remember { longArrayOf(0L) }
+    val lastLoadedUrl = remember { arrayOf<String?>(null) }
     var tracks by remember { mutableStateOf<Tracks?>(null) }
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
     var menuOpen by remember { mutableStateOf(false) }
@@ -133,22 +150,20 @@ fun ChannelPlayerScreen(
     var preferredAudioLang by remember { mutableStateOf<String?>(null) }
     val latestPreferredLang = rememberUpdatedState(preferredAudioLang)
     val latestOnNext = rememberUpdatedState(onNext)
+    var overlayCategory by remember { mutableStateOf<String?>(null) }
+    var overlayQuery by remember { mutableStateOf("") }
 
     DisposableEffect(exo) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(s: Int) {
                 playerState = s
                 if (s == Player.STATE_READY) {
-                    reconnectAttempt = 0; failed = false
+                    reconnectAttempt = 0; failed = false; retryPositionMs = 0L
                     lastReadyAt[0] = android.os.SystemClock.elapsedRealtime()
                 }
                 if (s == Player.STATE_ENDED) latestOnNext.value()
             }
             override fun onPlayerError(e: PlaybackException) {
-                // Non-recoverable errors won't fix themselves by retrying — fail fast with a clear
-                // message instead of looping the whole budget. Validated against the real playlist:
-                // dead-DNS + 4xx are ~15% of channels and never recover in-session. Walk the cause
-                // chain because Media3 nests the HTTP/DNS exception below the PlaybackException.
                 var cause: Throwable? = e.cause
                 var httpStatus: Int? = null
                 var dnsDead = false
@@ -157,19 +172,23 @@ fun ChannelPlayerScreen(
                     if (cause is java.net.UnknownHostException) dnsDead = true
                     cause = cause.cause
                 }
-                if (dnsDead || e.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND || httpStatus in 400..499) {
+                // Non-recoverable: dead DNS, 4xx HTTP, file not found, or parse failure
+                // (parse failure catches GDrive quota HTML masquerading as video).
+                if (dnsDead ||
+                    e.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ||
+                    e.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+                    e.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+                    httpStatus in 400..499) {
                     failed = true; reconnectAttempt = 0; return
                 }
-                // Live IPTV streams drop constantly — re-prepare with backoff before giving up. A
-                // drop after steady playback re-earns the full budget; brief READY flaps count
-                // toward the cap so a dead/looping stream fails instead of reconnecting forever.
+                // Save position for VOD retry; for live streams currentPosition is irrelevant.
+                val pos = exo.currentPosition
+                if (pos > 3_000L) retryPositionMs = pos
                 val stable = lastReadyAt[0] != 0L &&
                     android.os.SystemClock.elapsedRealtime() - lastReadyAt[0] > STABLE_MS
                 val attempt = if (stable) 1 else reconnectAttempt + 1
-                if (attempt <= MAX_RETRIES) {
-                    reconnectAttempt = attempt
-                    handler.postDelayed({ runCatching { exo.prepare(); exo.play() } }, 1200L * attempt)
-                } else { failed = true; reconnectAttempt = 0 }
+                if (attempt <= MAX_RETRIES) reconnectAttempt = attempt
+                else { failed = true; reconnectAttempt = 0 }
             }
             override fun onTracksChanged(t: Tracks) {
                 tracks = t
@@ -178,7 +197,7 @@ fun ChannelPlayerScreen(
                     for (i in 0 until g.length) {
                         if (!g.isTrackSupported(i)) continue
                         val lang = g.getTrackFormat(i).language ?: continue
-                        if (lang.lowercase().take(3) == pref.lowercase().take(3)) {
+                        if (normalizeIso639(lang) == normalizeIso639(pref)) {
                             exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
                                 .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, i)).build()
                             return
@@ -188,7 +207,15 @@ fun ChannelPlayerScreen(
             }
         }
         exo.addListener(listener)
-        onDispose { handler.removeCallbacksAndMessages(null); exo.removeListener(listener); exo.release() }
+        onDispose { exo.removeListener(listener) }
+    }
+
+    // Save resume position when leaving the channel (channel flip or screen navigation).
+    DisposableEffect(state.current.id) {
+        onDispose {
+            val pos = exo.currentPosition
+            if (pos > 3_000L) savePlaybackPosition(state.current.url, pos)
+        }
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -203,26 +230,63 @@ fun ChannelPlayerScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
     }
 
-    // Keep the TV awake while the player is on-screen — live IPTV goes long spells with no key input.
+    // Keep the TV awake while the player is on-screen.
     DisposableEffect(Unit) {
         val window = (context as? android.app.Activity)?.window
         window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         onDispose { window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
     }
 
-    val current = state.current
-    LaunchedEffect(current.id, retryCtr) {
-        failed = false; slept = false; userPaused = false; reconnectAttempt = 0; lastReadyAt[0] = 0L
-        handler.removeCallbacksAndMessages(null)
-        val http = DefaultHttpDataSource.Factory()
-            .setUserAgent(current.userAgent?.takeIf { it.isNotBlank() } ?: DEFAULT_UA)
-            .setAllowCrossProtocolRedirects(true)
-        current.referrer?.takeIf { it.isNotBlank() }?.let { http.setDefaultRequestProperties(mapOf("Referer" to it)) }
-        exo.setMediaSource(DefaultMediaSourceFactory(http).createMediaSource(MediaItem.fromUri(current.url)))
-        exo.prepare(); exo.playWhenReady = true
+    // Network recovery: when connectivity is restored and the stream is in failed state, retry.
+    DisposableEffect(Unit) {
+        val cm = context.getSystemService(android.content.Context.CONNECTIVITY_SERVICE)
+                as android.net.ConnectivityManager
+        val cb = object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) {
+                if (failed) retryCtr++
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            runCatching { cm.registerDefaultNetworkCallback(cb) }
+        }
+        onDispose { runCatching { cm.unregisterNetworkCallback(cb) } }
     }
 
-    // Sleep timer: after the chosen delay, pause and show a resume prompt. One-shot.
+    val current = state.current
+    LaunchedEffect(current.id, retryCtr) {
+        // If the player already has this URL loaded and is healthy, skip re-preparing
+        // (happens when returning from EPG guide navigation without changing channel).
+        if (retryCtr == 0 && lastLoadedUrl[0] == current.url &&
+            exo.playbackState in listOf(Player.STATE_READY, Player.STATE_BUFFERING)) {
+            playerState = exo.playbackState
+            return@LaunchedEffect
+        }
+        failed = false; slept = false; userPaused = false; reconnectAttempt = 0
+        retryPositionMs = 0L; lastReadyAt[0] = 0L; lastLoadedUrl[0] = current.url
+        val http = DefaultHttpDataSource.Factory()
+            .setUserAgent(current.userAgent?.takeIf { it.isNotBlank() } ?: DEFAULT_UA)
+            .setConnectTimeoutMs(8_000)
+            .setReadTimeoutMs(15_000)
+            .setAllowCrossProtocolRedirects(true)
+        current.referrer?.takeIf { it.isNotBlank() }
+            ?.let { http.setDefaultRequestProperties(mapOf("Referer" to it)) }
+        val resumeMs = getPlaybackPosition(current.url)
+        exo.setMediaSource(DefaultMediaSourceFactory(http).createMediaSource(MediaItem.fromUri(current.url)))
+        exo.prepare()
+        exo.playWhenReady = true
+        if (resumeMs > 3_000L) exo.seekTo(resumeMs)
+    }
+
+    // Coroutine-based reconnect with exponential backoff (replaces Handler.postDelayed to
+    // eliminate the race where a stale handler fires after the channel has already changed).
+    LaunchedEffect(reconnectAttempt, current.id) {
+        if (reconnectAttempt <= 0) return@LaunchedEffect
+        delay(minOf(1_200L shl (reconnectAttempt - 1), 30_000L))
+        runCatching { exo.prepare(); exo.playWhenReady = true }
+        if (retryPositionMs > 3_000L && !exo.isCurrentMediaItemDynamic) exo.seekTo(retryPositionMs)
+    }
+
+    // Sleep timer: after the chosen delay, pause and show a resume prompt.
     LaunchedEffect(sleepMin) {
         if (sleepMin <= 0) return@LaunchedEffect
         delay(sleepMin * 60_000L)
@@ -236,7 +300,9 @@ fun ChannelPlayerScreen(
     }
 
     var infoVisible by remember { mutableStateOf(true) }
-    LaunchedEffect(state.index, state.epg) { infoVisible = true; delay(6000); infoVisible = false }
+    // Keyed only on index — EPG data updates don't restart the 6-second timer (avoids banner flicker
+    // every time the EPG poller updates the now/next title while the user is watching).
+    LaunchedEffect(state.index) { infoVisible = true; delay(6000); infoVisible = false }
 
     Box(
         Modifier
@@ -259,14 +325,34 @@ fun ChannelPlayerScreen(
                     retryCtr++; return@onPreviewKeyEvent true
                 }
                 digitOf(code)?.let { onDigit(it); return@onPreviewKeyEvent true }
+                val isVod = exo.playbackState == Player.STATE_READY && !exo.isCurrentMediaItemDynamic
                 when (code) {
                     KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_UP -> { onPrev(); true }
                     KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_CHANNEL_DOWN -> { onNext(); true }
-                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DPAD_LEFT -> { onOverlay(true); true }
-                    KeyEvent.KEYCODE_DPAD_RIGHT -> { onPreviousChannel(); true }
+                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> { onOverlay(true); true }
+                    // VOD: left/right seeks 10s/30s; live: left opens overlay, right switches last channel.
+                    KeyEvent.KEYCODE_DPAD_LEFT -> if (isVod) {
+                        exo.seekTo(maxOf(0L, exo.currentPosition - 10_000L)); true
+                    } else { onOverlay(true); true }
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> if (isVod) {
+                        val dur = exo.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+                        exo.seekTo(minOf(dur, exo.currentPosition + 30_000L)); true
+                    } else { onPreviousChannel(); true }
                     KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_BUTTON_MODE -> { menuOpen = true; true }
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_SPACE ->
                         { if (exo.isPlaying) { exo.pause(); userPaused = true } else { exo.play(); userPaused = false }; true }
+                    KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                        if (isVod) {
+                            val dur = exo.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+                            exo.seekTo(minOf(dur, exo.currentPosition + 30_000L))
+                        }
+                        true
+                    }
+                    KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                        if (isVod) exo.seekTo(maxOf(0L, exo.currentPosition - 10_000L))
+                        true
+                    }
+                    KeyEvent.KEYCODE_MEDIA_STOP -> { exo.pause(); userPaused = true; true }
                     else -> false
                 }
             },
@@ -305,7 +391,14 @@ fun ChannelPlayerScreen(
                 Text("Reconnecting… ($reconnectAttempt/$MAX_RETRIES)", style = DsType.Meta)
             }
             playerState == Player.STATE_BUFFERING ->
-                CircularProgressIndicator(color = DsColor.Amber, modifier = Modifier.align(Alignment.Center).size(48.dp))
+                Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(color = DsColor.Amber, modifier = Modifier.size(48.dp))
+                    val pct = exo.bufferedPercentage
+                    if (pct in 1..99) {
+                        Spacer(Modifier.height(6.dp))
+                        Text("$pct%", style = DsType.Caption)
+                    }
+                }
         }
 
         if (state.numberInput.isNotEmpty()) {
@@ -321,7 +414,8 @@ fun ChannelPlayerScreen(
         }
 
         if (state.overlayOpen) {
-            ChannelOverlay(state, overlayFocus, onJump)
+            ChannelOverlay(state, overlayFocus, overlayCategory, overlayQuery,
+                { overlayCategory = it }, { overlayQuery = it }, onJump)
         }
     }
 
@@ -375,7 +469,7 @@ private fun playerMenuActions(
         })
     }
 
-    // Compact subtitles: single cycling item (Off → track 1 → … → Off)
+    // Compact subtitles: single cycling item (Off -> track 1 -> ... -> Off)
     val subTracks = groups.filter { it.type == C.TRACK_TYPE_TEXT }
         .flatMap { g -> (0 until g.length).filter { g.isTrackSupported(it) }.map { i -> g to i } }
     if (subTracks.isNotEmpty()) {
@@ -385,7 +479,6 @@ private fun playerMenuActions(
         val countLabel = if (selIdx < 0) "Off" else "${selIdx + 1}/${subTracks.size}"
         add(ContextAction("Subtitles: $curLabel ($countLabel) →", DsIcons.ListView) {
             if (selIdx < 0 || selIdx + 1 >= subTracks.size) {
-                // last track (or Off) → cycle: Off→first or last→Off
                 if (selIdx < 0) {
                     val (ng, ni) = subTracks[0]
                     exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
@@ -403,6 +496,15 @@ private fun playerMenuActions(
             }
         })
     }
+
+    // Playback speed cycling: 1x -> 1.5x -> 2x -> 1x
+    val speeds = floatArrayOf(1.0f, 1.5f, 2.0f)
+    val speedLabels = arrayOf("1x", "1.5x", "2x")
+    val curSpeedIdx = speeds.indexOfFirst { kotlin.math.abs(it - exo.playbackParameters.speed) < 0.1f }.coerceAtLeast(0)
+    val nextSpeedIdx = (curSpeedIdx + 1) % speeds.size
+    add(ContextAction("Speed: ${speedLabels[curSpeedIdx]} →", DsIcons.Play) {
+        exo.setPlaybackSpeed(speeds[nextSpeedIdx])
+    })
 
     add(ContextAction("Video fit · ${fitName(resizeMode)}", DsIcons.ListView) { onResize(nextFit(resizeMode)) })
     add(ContextAction("Sleep timer · ${sleepName(sleepMin)}", DsIcons.Chevron) { onSleep(nextSleep(sleepMin)) })
@@ -445,9 +547,15 @@ private fun ChannelInfoBar(state: UiScreen.ChannelPlayer, modifier: Modifier) {
 }
 
 @Composable
-private fun ChannelOverlay(state: UiScreen.ChannelPlayer, firstFocus: FocusRequester, onJump: (Int) -> Unit) {
-    var category by remember { mutableStateOf<String?>(null) }
-    var query by remember { mutableStateOf("") }
+private fun ChannelOverlay(
+    state: UiScreen.ChannelPlayer,
+    firstFocus: FocusRequester,
+    category: String?,
+    query: String,
+    onCategoryChange: (String?) -> Unit,
+    onQueryChange: (String) -> Unit,
+    onJump: (Int) -> Unit,
+) {
     val searchFocus = remember { FocusRequester() }
     val categories = remember(state.channels) { state.channels.mapNotNull { it.group }.distinct() }
     val f = query.trim().lowercase()
@@ -457,21 +565,25 @@ private fun ChannelOverlay(state: UiScreen.ChannelPlayer, firstFocus: FocusReque
         }
     }
     val focusRow = filtered.indexOfFirst { it.index == state.index }.let { if (it >= 0) it else 0 }
-    val listState = rememberLazyListState()
-    LaunchedEffect(category, f) { runCatching { listState.scrollToItem(focusRow.coerceAtLeast(0)) } }
+    // initialFirstVisibleItemIndex avoids the scroll-from-top flash on first render.
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = focusRow.coerceAtLeast(0))
+    LaunchedEffect(category, f) {
+        if (category != null || f.isNotEmpty()) runCatching { listState.scrollToItem(0) }
+        else runCatching { listState.scrollToItem(focusRow.coerceAtLeast(0)) }
+    }
 
     Box(Modifier.fillMaxHeight().width(420.dp).background(DsColor.Ink.copy(alpha = 0.96f))) {
         Column(Modifier.fillMaxSize().padding(16.dp)) {
-            DsTextField(query, { query = it }, "Search channels…", Modifier.fillMaxWidth().focusRequester(searchFocus).focusProperties { down = firstFocus })
+            DsTextField(query, { onQueryChange(it) }, "Search channels…", Modifier.fillMaxWidth().focusRequester(searchFocus).focusProperties { down = firstFocus })
             Spacer(Modifier.height(6.dp))
             Text("◄ Search    ·    ▼ List", style = DsType.Caption)
             if (categories.isNotEmpty()) {
                 Spacer(Modifier.height(10.dp))
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item { NavChip("All", null, active = category == null) { category = null } }
+                    item { NavChip("All", null, active = category == null) { onCategoryChange(null) } }
                     items(categories.size) { i ->
                         val c = categories[i]
-                        NavChip(c, null, active = category == c) { category = c }
+                        NavChip(c, null, active = category == c) { onCategoryChange(c) }
                     }
                 }
             }
@@ -517,11 +629,21 @@ private fun trackName(f: Format, i: Int): String {
     return lang ?: f.label ?: "Track ${i + 1}"
 }
 
-private fun langLabel(code: String): String = when (code.lowercase().take(3)) {
+private fun langLabel(code: String): String {
+    val c = code.trim().lowercase()
+    val tag = ISO639_2_TO_1[c.take(3)] ?: if (c.length <= 2) c else c.take(2)
+    return try {
+        java.util.Locale.forLanguageTag(tag)
+            .getDisplayLanguage(java.util.Locale.ENGLISH)
+            .takeIf { it.isNotEmpty() && it != tag }
+    } catch (_: Exception) { null } ?: langLabelFallback(c)
+}
+
+private fun langLabelFallback(c: String): String = when (c.take(3)) {
     "tel" -> "Telugu"; "hin" -> "Hindi"; "eng" -> "English"; "tam" -> "Tamil"
     "kan" -> "Kannada"; "mal" -> "Malayalam"; "ben" -> "Bengali"; "mar" -> "Marathi"
     "guj" -> "Gujarati"; "urd" -> "Urdu"; "pan" -> "Punjabi"; "ori" -> "Odia"
-    else -> code.uppercase()
+    else -> c.uppercase()
 }
 
 @OptIn(UnstableApi::class)
@@ -541,8 +663,10 @@ private fun nextFit(mode: Int): Int = when (mode) {
 private fun sleepName(min: Int): String = if (min <= 0) "Off" else "$min min"
 private fun nextSleep(min: Int): Int = when (min) { 0 -> 15; 15 -> 30; 30 -> 60; else -> 0 }
 
-private fun digitOf(code: Int): Int? = when (code) {
-    in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> code - KeyEvent.KEYCODE_0
-    in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_9 -> code - KeyEvent.KEYCODE_NUMPAD_0
-    else -> null
+/** Map a keycode for 0-9 on a d-pad/remote to the corresponding digit, or null if not a digit key. */
+private fun digitOf(keyCode: Int): Int? = when (keyCode) {
+    KeyEvent.KEYCODE_0 -> 0; KeyEvent.KEYCODE_1 -> 1; KeyEvent.KEYCODE_2 -> 2
+    KeyEvent.KEYCODE_3 -> 3; KeyEvent.KEYCODE_4 -> 4; KeyEvent.KEYCODE_5 -> 5
+    KeyEvent.KEYCODE_6 -> 6; KeyEvent.KEYCODE_7 -> 7; KeyEvent.KEYCODE_8 -> 8
+    KeyEvent.KEYCODE_9 -> 9; else -> null
 }
