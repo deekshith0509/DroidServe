@@ -82,8 +82,7 @@ object LinkStore {
         uniqueItems.reverse()   // restore original order
 
         if (uniqueItems.isEmpty()) {
-            version to ArrayList(links)
-            return@synchronized
+            return@synchronized version to ArrayList(links)
         }
 
         // Build new link objects and replace any existing entries with the same URLs.
