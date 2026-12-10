@@ -33,6 +33,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -129,6 +130,9 @@ fun ChannelPlayerScreen(
     var slept by remember { mutableStateOf(false) }
     var userPaused by remember { mutableStateOf(false) }
     var retryCtr by remember { mutableIntStateOf(0) }
+    var preferredAudioLang by remember { mutableStateOf<String?>(null) }
+    val latestPreferredLang = rememberUpdatedState(preferredAudioLang)
+    val latestOnNext = rememberUpdatedState(onNext)
 
     DisposableEffect(exo) {
         val listener = object : Player.Listener {
@@ -138,6 +142,7 @@ fun ChannelPlayerScreen(
                     reconnectAttempt = 0; failed = false
                     lastReadyAt[0] = android.os.SystemClock.elapsedRealtime()
                 }
+                if (s == Player.STATE_ENDED) latestOnNext.value()
             }
             override fun onPlayerError(e: PlaybackException) {
                 // Non-recoverable errors won't fix themselves by retrying — fail fast with a clear
@@ -166,7 +171,21 @@ fun ChannelPlayerScreen(
                     handler.postDelayed({ runCatching { exo.prepare(); exo.play() } }, 1200L * attempt)
                 } else { failed = true; reconnectAttempt = 0 }
             }
-            override fun onTracksChanged(t: Tracks) { tracks = t }
+            override fun onTracksChanged(t: Tracks) {
+                tracks = t
+                val pref = latestPreferredLang.value ?: return
+                t.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.forEach { g ->
+                    for (i in 0 until g.length) {
+                        if (!g.isTrackSupported(i)) continue
+                        val lang = g.getTrackFormat(i).language ?: continue
+                        if (lang.lowercase().take(3) == pref.lowercase().take(3)) {
+                            exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                                .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, i)).build()
+                            return
+                        }
+                    }
+                }
+            }
         }
         exo.addListener(listener)
         onDispose { handler.removeCallbacksAndMessages(null); exo.removeListener(listener); exo.release() }
@@ -307,7 +326,7 @@ fun ChannelPlayerScreen(
     }
 
     if (menuOpen) {
-        ContextMenu("Player", playerMenuActions(exo, tracks, resizeMode, sleepMin, { resizeMode = it }, { sleepMin = it; slept = false }, onExternal, state.title, onSaveToHome, onGuide, state.canGuide, vlcInstalled, state.channels.isNotEmpty(), onVlc, onVlcAll), onDismiss = { menuOpen = false })
+        ContextMenu("Player", playerMenuActions(exo, tracks, resizeMode, sleepMin, { resizeMode = it }, { sleepMin = it; slept = false }, onExternal, state.title, onSaveToHome, onGuide, state.canGuide, vlcInstalled, state.channels.isNotEmpty(), onVlc, onVlcAll, onAudioLangSelected = { preferredAudioLang = it }), onDismiss = { menuOpen = false })
     }
 
     LaunchedEffect(Unit) { runCatching { playerFocus.requestFocus() } }
@@ -330,6 +349,7 @@ private fun playerMenuActions(
     hasChannels: Boolean,
     onVlc: () -> Unit,
     onVlcAll: () -> Unit,
+    onAudioLangSelected: (String?) -> Unit,
 ): List<ContextAction> = buildList {
     if (canGuide) add(ContextAction("TV guide (now & next)", DsIcons.Info) { onGuide() })
     if (saveTitle != null) add(ContextAction("Save “$saveTitle” to Home", DsIcons.Link) { onSave() })
@@ -338,37 +358,52 @@ private fun playerMenuActions(
         if (hasChannels) add(ContextAction("Play all in VLC", DsIcons.Play) { onVlcAll() })
     }
     val groups = tracks?.groups ?: emptyList()
-    val audio = groups.filter { it.type == C.TRACK_TYPE_AUDIO }
-    if (audio.sumOf { it.length } > 1) {
-        audio.forEach { g ->
-            for (i in 0 until g.length) {
-                if (!g.isTrackSupported(i)) continue
-                val sel = g.isTrackSelected(i)
-                add(ContextAction((if (sel) "● " else "") + "Audio · " + trackName(g.getTrackFormat(i), i), DsIcons.Play) {
-                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
-                        .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, i)).build()
-                })
-            }
-        }
-    }
-    val text = groups.filter { it.type == C.TRACK_TYPE_TEXT }
-    if (text.isNotEmpty()) {
-        add(ContextAction("Subtitles · Off", DsIcons.ListView) {
+
+    // Compact audio: single cycling item instead of one-per-track flood
+    val audioTracks = groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+        .flatMap { g -> (0 until g.length).filter { g.isTrackSupported(it) }.map { i -> g to i } }
+    if (audioTracks.size > 1) {
+        val selIdx = audioTracks.indexOfFirst { (g, i) -> g.isTrackSelected(i) }.coerceAtLeast(0)
+        val (sg, si) = audioTracks[selIdx]
+        val label = trackName(sg.getTrackFormat(si), si)
+        val nextIdx = (selIdx + 1) % audioTracks.size
+        val (ng, ni) = audioTracks[nextIdx]
+        add(ContextAction("Audio: $label (${selIdx + 1}/${audioTracks.size}) →", DsIcons.Play) {
             exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+                .setOverrideForType(TrackSelectionOverride(ng.mediaTrackGroup, ni)).build()
+            onAudioLangSelected(ng.getTrackFormat(ni).language)
         })
-        text.forEach { g ->
-            for (i in 0 until g.length) {
-                if (!g.isTrackSupported(i)) continue
-                val sel = g.isTrackSelected(i)
-                add(ContextAction((if (sel) "● " else "") + "Subtitle · " + trackName(g.getTrackFormat(i), i), DsIcons.ListView) {
+    }
+
+    // Compact subtitles: single cycling item (Off → track 1 → … → Off)
+    val subTracks = groups.filter { it.type == C.TRACK_TYPE_TEXT }
+        .flatMap { g -> (0 until g.length).filter { g.isTrackSupported(it) }.map { i -> g to i } }
+    if (subTracks.isNotEmpty()) {
+        val disabled = exo.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)
+        val selIdx = if (disabled) -1 else subTracks.indexOfFirst { (g, i) -> g.isTrackSelected(i) }
+        val curLabel = if (selIdx < 0) "Off" else subTracks[selIdx].let { (g, i) -> trackName(g.getTrackFormat(i), i) }
+        val countLabel = if (selIdx < 0) "Off" else "${selIdx + 1}/${subTracks.size}"
+        add(ContextAction("Subtitles: $curLabel ($countLabel) →", DsIcons.ListView) {
+            if (selIdx < 0 || selIdx + 1 >= subTracks.size) {
+                // last track (or Off) → cycle: Off→first or last→Off
+                if (selIdx < 0) {
+                    val (ng, ni) = subTracks[0]
                     exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
                         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                        .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, i)).build()
-                })
+                        .setOverrideForType(TrackSelectionOverride(ng.mediaTrackGroup, ni)).build()
+                } else {
+                    exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+                }
+            } else {
+                val (ng, ni) = subTracks[selIdx + 1]
+                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .setOverrideForType(TrackSelectionOverride(ng.mediaTrackGroup, ni)).build()
             }
-        }
+        })
     }
+
     add(ContextAction("Video fit · ${fitName(resizeMode)}", DsIcons.ListView) { onResize(nextFit(resizeMode)) })
     add(ContextAction("Sleep timer · ${sleepName(sleepMin)}", DsIcons.Chevron) { onSleep(nextSleep(sleepMin)) })
     add(ContextAction("Open in external player", DsIcons.Link) { onExternal() })
