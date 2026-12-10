@@ -69,14 +69,15 @@ object ServerLog {
     private fun rotateIfNeeded() {
         val f = logFile ?: return
         if (!f.exists() || f.length() < MAX_FILE_BYTES) return
+        val dir = f.parentFile ?: return
         // Shift existing files: .4 -> delete, .3 -> .4, ... .1 -> .2, current -> .1
         for (i in (MAX_FILES - 1) downTo 1) {
-            val src = File(f, "$f.$i")
-            val dst = File(f, "$f.${i + 1}")
+            val src = File(dir, "${f.name}.$i")
+            val dst = File(dir, "${f.name}.${i + 1}")
             if (src.exists()) {
                 if (i == MAX_FILES - 1) src.delete() else src.renameTo(dst)
             }
         }
-        f.renameTo(File(f, "$f.1"))
+        f.renameTo(File(dir, "${f.name}.1"))
     }
 }

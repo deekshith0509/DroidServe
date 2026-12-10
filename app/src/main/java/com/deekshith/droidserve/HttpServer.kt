@@ -1,8 +1,10 @@
 package com.deekshith.droidserve
 
 import android.app.*
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.database.Cursor
 import android.net.ConnectivityManager
@@ -295,8 +297,11 @@ class HttpServer(
     // ── Long-poll watchdog: track active long-poll start times and force-close any that
     //     exceed the watchdog timeout, preventing them from pinning workers until the
     //     kernel TCP give-up (~15 min).
-    private const val LONG_POLL_WATCHDOG_MS = 28_000L
+    private val LONG_POLL_WATCHDOG_MS = 28_000L
     private val activePolls: MutableMap<String, Long> = Collections.synchronizedMap(HashMap())
+    // IP passed from accept() → exec() on the same thread; and handler→IP map for closed() on another thread.
+    private val lastAcceptedIp = ThreadLocal<String>()
+    private val handlerIpMap = ConcurrentHashMap<ClientHandler, String>()
     @Volatile private var watchdogRunning = true
     private val watchdogThread: Thread = Thread({
         while (watchdogRunning) {
@@ -314,7 +319,7 @@ class HttpServer(
         }
     }
 
-    /// Check for overdue polls and close their handlers. Returns count of closed polls.
+    /// Check for overdue polls and evict them from tracking. Returns count removed.
     private fun watchdogPolls(): Int {
         val now = SystemClock.elapsedRealtime()
         val overdue: MutableList<String> = ArrayList()
@@ -322,10 +327,9 @@ class HttpServer(
             activePolls.forEach { (key, start) ->
                 if (now - start > LONG_POLL_WATCHDOG_MS) overdue.add(key)
             }
+            overdue.forEach { activePolls.remove(it) }
         }
-        overdue.forEach { key ->
-            Log.w(TAG, "Long-poll watchdog: closing overdue poll $key")
-        }
+        overdue.forEach { key -> Log.w(TAG, "Long-poll watchdog: evicted overdue poll $key") }
         return overdue.size
     }
 
@@ -360,9 +364,9 @@ class HttpServer(
                 return object : ServerSocket() {
                     override fun accept(): Socket = super.accept().also { s ->
                         runCatching {
+                            lastAcceptedIp.set(s.inetAddress?.hostAddress ?: "?")
                             s.tcpNoDelay = true
                             s.keepAlive = true
-                            s.connectTimeout = options.socketConnectTimeoutMs
                             s.soTimeout = options.socketReadTimeoutMs
                             ParcelFileDescriptor.fromSocket(s).use { pfd ->
                                 Os.setsockoptTimeval(
@@ -387,8 +391,7 @@ class HttpServer(
 
             override fun closed(clientHandler: ClientHandler) {
                 running.remove(clientHandler)
-                // Release per-client connection slot on handler close.
-                val ip = clientHandler.acceptSocket.inetAddress.hostAddress
+                val ip = handlerIpMap.remove(clientHandler) ?: return
                 synchronized(clientConns) {
                     clientConns[ip]?.let { count ->
                         val remaining = count.decrementAndGet()
@@ -398,12 +401,13 @@ class HttpServer(
             }
 
             override fun exec(clientHandler: ClientHandler) {
-                // Per-client concurrency gate: reject beyond maxConnectionsPerClient per IP.
-                val ip = clientHandler.acceptSocket.inetAddress.hostAddress
+                val ip = lastAcceptedIp.get() ?: "?"
+                handlerIpMap[clientHandler] = ip
                 synchronized(clientConns) {
                     val active = clientConns.getOrPut(ip) { AtomicInteger(0) }
                     if (active.get() >= options.maxConnectionsPerClient) {
-                        Log.w(TAG, "Client $ip exceeded $maxConnectionsPerClient concurrent connections — rejecting")
+                        Log.w(TAG, "Client $ip exceeded ${options.maxConnectionsPerClient} concurrent connections — rejecting")
+                        handlerIpMap.remove(clientHandler)
                         try { clientHandler.close() } catch (_: Exception) {}
                         return
                     }
@@ -477,7 +481,7 @@ class HttpServer(
             Log.e(TAG, "Unhandled error: ${session.uri}", e)
             errJson(Response.Status.INTERNAL_ERROR, "Internal error")
         } finally {
-            currentSession = null
+            currentSession.remove()
         }
         val ms = System.currentTimeMillis() - t0
         val code = resp.status.requestStatus
@@ -496,7 +500,7 @@ class HttpServer(
         val body = buildString {
             append("{")
             append("\"poolActive\":").append(executor.activeCount).append(",")
-            append("\"poolQueueSize\":").append(executor.queue.size()).append(",")
+            append("\"poolQueueSize\":").append(executor.queue.size).append(",")
             append("\"poolRejected\":").append(poolRejectedCount).append(",")
             append("\"poolPeakActive\":").append(poolPeakActive).append(",")
             append("\"clientConns\":{")
@@ -510,7 +514,7 @@ class HttpServer(
 
     private fun dispatch(session: IHTTPSession): Response {
         val method = session.method
-        currentSession = session
+        currentSession.set(session)
 
         if (method == Method.OPTIONS)
             return newFixedLengthResponse(Response.Status.OK, "text/plain", "").also {
@@ -1167,13 +1171,11 @@ class HttpServer(
             return newFixedLengthResponse(Response.Status.OK, mime, body)
                 .also { cors(it); it.addHeader("Cache-Control", "no-store") }
 
-        val gzipped = body.toByteArray(Charsets.UTF_8).use { input ->
-            ByteArrayOutputStream().use { out ->
-                GZIPOutputStream(out).use { gz ->
-                    gz.write(input)
-                }
-                out.toByteArray()
+        val gzipped = ByteArrayOutputStream().use { out ->
+            GZIPOutputStream(out).use { gz ->
+                gz.write(body.toByteArray(Charsets.UTF_8))
             }
+            out.toByteArray()
         }
         return newFixedLengthResponse(Response.Status.OK, mime, ByteArrayInputStream(gzipped), gzipped.size.toLong())
             .also {
@@ -1182,12 +1184,12 @@ class HttpServer(
                 it.addHeader("Cache-Control", "no-store")
                 it.addHeader("Vary", "Accept-Encoding")
             }
+    }
 
-    // Holds the session currently being dispatched, so jsonResponse can inspect headers for gzip.
-    // Set at the top of dispatch(); cleared in finally.
-    @Volatile private var currentSession: IHTTPSession? = null
+    // Holds the session currently being dispatched per-thread, so jsonResponse can inspect headers for gzip.
+    private val currentSession = ThreadLocal<IHTTPSession?>()
 
-    private fun sessionCurrent(): IHTTPSession? = currentSession
+    private fun sessionCurrent(): IHTTPSession? = currentSession.get()
 
     // Accept only URLs a media player / torrent client / browser can actually open. Keeps the
     // relay from being turned into a store for arbitrary junk, without trying to validate reach.
@@ -2148,9 +2150,10 @@ class ServerForegroundService : Service() {
         private const val CHANNEL_ID      = "droidserve_channel"
         private const val NOTIFICATION_ID = 1001
 
-        const val ACTION_START        = "ACTION_START"
-        const val ACTION_STOP         = "ACTION_STOP"
-        const val ACTION_SYNC         = "ACTION_SYNC"   // reconcile UI state after process recreation
+        const val ACTION_START           = "ACTION_START"
+        const val ACTION_STOP            = "ACTION_STOP"
+        const val ACTION_SYNC            = "ACTION_SYNC"   // reconcile UI state after process recreation
+        const val ACTION_KEEPALIVE_PING  = "ACTION_KEEPALIVE_PING"  // alarm fires even in Doze
         const val EXTRA_URI           = "extra_uri"
         const val EXTRA_PORT          = "extra_port"
         const val EXTRA_PASSWORD      = "extra_password"
@@ -2165,8 +2168,9 @@ class ServerForegroundService : Service() {
         const val EXTRA_MAX_UPLOAD_MB = "extra_max_upload_mb"
         const val EXTRA_OVERWRITE     = "extra_overwrite"
 
-        const val PREF_FILE        = "droidserve_prefs"
-        private const val KEY_URI  = "server_uri"
+        const val PREF_FILE           = "droidserve_prefs"
+        private const val KEY_URI     = "server_uri"
+        private const val KEY_WAS_RUNNING = "server_was_running"
         const val KEY_PORT         = "server_port"
         const val KEY_PASSWORD     = "server_password"
         const val KEY_USERNAME     = "server_username"
@@ -2188,12 +2192,14 @@ class ServerForegroundService : Service() {
     private var httpServer: HttpServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var wifiLockHighPerf: WifiManager.WifiLock? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var keepAlive: SilentAudioKeepAlive? = null
     private var nsd: NsdAdvertiser? = null
     private var autoStopJob: Job? = null
     private var heartbeatJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var idleReceiver: BroadcastReceiver? = null
     // Single-flight refresh: a new connectivity event cancels the previous pending refresh so
     // rapid toggles can never run overlapping mDNS re-registers (which would leak a listener).
     private var networkChangeJob: Job? = null
@@ -2210,6 +2216,14 @@ class ServerForegroundService : Service() {
             // Stop arrives via startService / notification PendingIntent — no startForegroundService
             // contract to satisfy, so do NOT promote to foreground here (avoids a notification flash).
             ACTION_STOP  -> { stopAll(); return START_NOT_STICKY }
+            ACTION_KEEPALIVE_PING -> {
+                // Fired by AlarmManager even during Doze. Re-verify locks and NSD, then reschedule.
+                if (!stopped && synchronized(lock) { httpServer } != null) {
+                    acquireLocks()
+                    scheduleKeepalivePing()
+                }
+                return START_STICKY
+            }
             ACTION_SYNC  -> {
                 // The UI reopened and found this service alive but its in-memory state lost
                 // (process was recreated). If we hold a live server, re-publish its state so
@@ -2295,10 +2309,14 @@ class ServerForegroundService : Service() {
                     }
                 } catch (_: Exception) {}
 
-                // Watch for connectivity changes (Wi-Fi <-> mobile data, AP toggles) so the
-                // shown IP/URL, QR, notification and mDNS advert follow the reachable address
-                // instead of freezing at whatever it was when the server first started.
+                // Watch for connectivity changes (Wi-Fi <-> mobile data, AP toggles).
                 registerNetworkCallback()
+                // Doze-aware keep-alive: alarm fires even in deep Doze; re-registers NSD on exit.
+                registerIdleReceiver()
+                scheduleKeepalivePing()
+                // Persist running state so BootReceiver can restart after reboot.
+                getSharedPreferences(PREF_FILE, MODE_PRIVATE).edit()
+                    .putBoolean(KEY_WAS_RUNNING, true).apply()
 
                 withContext(Dispatchers.Main) {
                     (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
@@ -2391,11 +2409,14 @@ class ServerForegroundService : Service() {
         stopped = true
         serviceScope.coroutineContext.cancelChildren()
         unregisterNetworkCallback()
+        unregisterIdleReceiver()
+        cancelKeepalivePing()
         val srv = synchronized(lock) { val s = httpServer; httpServer = null; s }
         try { srv?.stop() } catch (_: Exception) {}
         releaseLocks()
         DirectoryCache.clear()
         ServerStateHolder.onStopped()
+        getSharedPreferences(PREF_FILE, MODE_PRIVATE).edit().putBoolean(KEY_WAS_RUNNING, false).apply()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -2403,6 +2424,8 @@ class ServerForegroundService : Service() {
     override fun onDestroy() {
         stopped = true
         unregisterNetworkCallback()
+        unregisterIdleReceiver()
+        cancelKeepalivePing()
         val srv = synchronized(lock) { val s = httpServer; httpServer = null; s }
         try { srv?.stop() } catch (_: Exception) {}
         releaseLocks()
@@ -2424,7 +2447,7 @@ class ServerForegroundService : Service() {
     }
 
     // Keep CPU and Wi-Fi awake during transfers so downloads don't stall when the screen sleeps.
-    @Suppress("DEPRECATION")  // FULL_HIGH_PERF is the pre-API-29 fallback for FULL_LOW_LATENCY
+    @Suppress("DEPRECATION")
     private fun acquireLocks() {
         if (wakeLock == null) {
             wakeLock = (getSystemService(POWER_SERVICE) as PowerManager)
@@ -2432,11 +2455,15 @@ class ServerForegroundService : Service() {
                 .also { it.setReferenceCounted(false); it.acquire() }
         }
         val wifi = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
-        if (wifiLock == null) {
-            // FULL_HIGH_PERF is a no-op on API 29+; LOW_LATENCY is its functional replacement.
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            wifiLock = wifi.createWifiLock(mode, "DroidServe::wifi")
+        // HIGH_PERF keeps the Wi-Fi radio awake regardless of screen state (the persistent lock).
+        // LOW_LATENCY adds extra latency benefits when the screen is on (screen-on-only on API 29+).
+        // We hold both: HIGH_PERF survives screen-off; LOW_LATENCY activates as a bonus when screen is on.
+        if (wifiLockHighPerf == null) {
+            wifiLockHighPerf = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "DroidServe::wifi-hp")
+                .also { it.setReferenceCounted(false); it.acquire() }
+        }
+        if (wifiLock == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "DroidServe::wifi-ll")
                 .also { it.setReferenceCounted(false); it.acquire() }
         }
         // Without a multicast lock the Wi-Fi driver filters incoming broadcast/multicast frames to
@@ -2483,9 +2510,73 @@ class ServerForegroundService : Service() {
         nsd = null
         try { wakeLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
         try { wifiLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+        try { wifiLockHighPerf?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
         try { multicastLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
         try { keepAlive?.stop() } catch (_: Exception) {}
-        wakeLock = null; wifiLock = null; multicastLock = null; keepAlive = null
+        wakeLock = null; wifiLock = null; wifiLockHighPerf = null; multicastLock = null; keepAlive = null
+    }
+
+    // Register a receiver for Doze exit events so we can re-register NSD the moment the device
+    // comes out of idle — otherwise the TV stays undiscoverable until the user unlocks the phone.
+    private fun registerIdleReceiver() {
+        if (idleReceiver != null) return
+        idleReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action != PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) return
+                val pm = getSystemService(POWER_SERVICE) as PowerManager
+                if (!pm.isDeviceIdleMode) onDozeExit()
+            }
+        }
+        try {
+            registerReceiver(idleReceiver, IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
+        } catch (_: Exception) { idleReceiver = null }
+    }
+
+    private fun unregisterIdleReceiver() {
+        idleReceiver?.let { try { unregisterReceiver(it) } catch (_: Exception) {} }
+        idleReceiver = null
+    }
+
+    // Device exited Doze — Wi-Fi is back, so re-acquire locks and re-register mDNS.
+    private fun onDozeExit() {
+        if (stopped || synchronized(lock) { httpServer } == null) return
+        serviceScope.launch {
+            delay(600) // let network interface settle
+            if (stopped || synchronized(lock) { httpServer } == null) return@launch
+            acquireLocks()
+            try {
+                nsd?.unregister()
+                nsd = NsdAdvertiser(this@ServerForegroundService).also { it.register(currentTitle, currentPort) }
+            } catch (_: Exception) {}
+            Log.d(TAG, "Doze exit: re-acquired locks and re-registered NSD at $currentTitle:$currentPort")
+        }
+    }
+
+    // Schedule a setAndAllowWhileIdle alarm every ~15 min. Fires even in deep Doze, which
+    // gives us a window to verify the server is alive and reschedule. Using inexact (not setExact)
+    // to avoid SCHEDULE_EXACT_ALARM permission requirement on API 31+.
+    private fun scheduleKeepalivePing() {
+        val am = getSystemService(ALARM_SERVICE) as AlarmManager
+        val pi = PendingIntent.getService(
+            this, 42,
+            Intent(this, ServerForegroundService::class.java).apply { action = ACTION_KEEPALIVE_PING },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        am.setAndAllowWhileIdle(
+            AlarmManager.ELAPSED_REALTIME_WAKEUP,
+            SystemClock.elapsedRealtime() + 15 * 60 * 1000L,
+            pi
+        )
+    }
+
+    private fun cancelKeepalivePing() {
+        val am = getSystemService(ALARM_SERVICE) as AlarmManager
+        val pi = PendingIntent.getService(
+            this, 42,
+            Intent(this, ServerForegroundService::class.java).apply { action = ACTION_KEEPALIVE_PING },
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        ) ?: return
+        am.cancel(pi)
     }
 
     private fun startForegroundCompat(n: Notification) {
