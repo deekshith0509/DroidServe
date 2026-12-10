@@ -469,7 +469,7 @@ class HttpServer(
         // Reject oversized headers before NanoHTTPD buffers them into memory.
         val headersSize = session.headers.entries.sumOf { (k, v) -> k.length + v.length }
         if (headersSize > options.maxRequestHeaderBytes)
-            return errJson(Response.Status.REQUEST_ENTITY_TOO_LARGE, "Request headers too large")
+            return errJson(Response.Status.PAYLOAD_TOO_LARGE, "Request headers too large")
 
         val resp = try {
             dispatch(session)
