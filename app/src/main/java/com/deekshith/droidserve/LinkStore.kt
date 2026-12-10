@@ -62,21 +62,43 @@ object LinkStore {
 
     /**
      * Add many URLs at once: one lock acquisition, one evict, one persist, one long-poll wake-up.
-     * Looping [add] N times would cause N full-file rewrites and bump the version N times.
-     * Each item is (url, label, logo); [group] is the shared playlist name.
+     * Items are deduplicated within the batch keeping the LAST occurrence in original order.
+     * The batch is prepended in original M3U order (first channel first), so a playlist appears
+     * on the TV in the same sequence as the source file — not reversed.
      */
     fun addBatch(items: List<NewLink>, group: String? = null): Pair<Int, List<Link>> = synchronized(lock) {
         val grp = group?.let { sanitize(it) }?.ifEmpty { null }
         fun opt(s: String?) = s?.let { sanitize(it) }?.ifEmpty { null }
+
+        // Deduplicate within the batch, keeping the LAST occurrence in original order.
+        // Process in reverse so the last original item is seen first and retained.
+        val uniqueItems = mutableListOf<NewLink>()
+        val seenUrls = mutableSetOf<String>()
         for (item in items.reversed()) {
-            val clean = sanitize(item.url); if (clean.isEmpty()) continue
-            links.removeAll { it.url == clean }
-            val lbl = sanitize(item.label.orEmpty()).ifEmpty { sanitize(labelFor(clean)) }.ifEmpty { clean.take(60) }
-            links.add(0, Link(nextId(), clean, lbl, System.currentTimeMillis(), true, grp,
-                opt(item.logo), opt(item.tvgId), opt(item.userAgent), opt(item.referrer), opt(item.tvgUrl)))
+            val clean = sanitize(item.url)
+            if (clean.isEmpty() || !seenUrls.add(clean)) continue
+            uniqueItems.add(item)
         }
+        uniqueItems.reverse()   // restore original order
+
+        if (uniqueItems.isEmpty()) {
+            version to ArrayList(links)
+            return@synchronized
+        }
+
+        // Build new link objects and replace any existing entries with the same URLs.
+        val newLinks = uniqueItems.map { item ->
+            val clean = sanitize(item.url)
+            val lbl = sanitize(item.label.orEmpty()).ifEmpty { sanitize(labelFor(clean)) }.ifEmpty { clean.take(60) }
+            Link(nextId(), clean, lbl, System.currentTimeMillis(), true, grp,
+                opt(item.logo), opt(item.tvgId), opt(item.userAgent), opt(item.referrer), opt(item.tvgUrl))
+        }
+        val newUrlSet = newLinks.map { it.url }.toSet()
+        links.removeAll { it.url in newUrlSet }
+        links.addAll(0, newLinks)
+
         while (links.size > CAP) links.removeAt(links.size - 1)
-        if (items.isNotEmpty()) bump()
+        bump()
         version to ArrayList(links)
     }
 

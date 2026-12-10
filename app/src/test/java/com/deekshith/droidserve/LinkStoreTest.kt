@@ -74,8 +74,9 @@ class LinkStoreTest {
         val (v, list) = LinkStore.addBatch(items)
         assertEquals(5, list.size)
         assertEquals("version must increment by exactly 1", before + 1, v)
-        assertEquals("Channel 5", list[0].label)  // newest-first
-        assertEquals("Channel 1", list[4].label)
+        // Original M3U order: first channel first, not reversed.
+        assertEquals("Channel 1", list[0].label)
+        assertEquals("Channel 5", list[4].label)
     }
 
     @Test fun addBatch_emptyItems_noVersionBump() {
