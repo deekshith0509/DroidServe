@@ -37,8 +37,11 @@ object LinkIngest {
     internal fun groupNameFor(url: String): String {
         val afterScheme = url.substringAfter("://", url).substringBefore('#').substringBefore('?')
         val host = afterScheme.substringBefore('/')
-        val lastSeg = afterScheme.substringAfter('/', "").trimEnd('/').substringAfterLast('/')
-        val base = if (lastSeg.isNotBlank()) lastSeg.substringBeforeLast('.', lastSeg) else host
+        // Only treat the last path segment as a filename when there's an actual path component;
+        // a bare host like "host.tv" must not be truncated to "host".
+        val pathPart = afterScheme.substringAfter('/', "")
+        val lastSeg = pathPart.trimEnd('/').substringAfterLast('/')
+        val base = if (pathPart.isNotEmpty() && lastSeg.isNotBlank()) lastSeg.substringBeforeLast('.', lastSeg) else host
         return base.ifBlank { "Playlist" }.take(40)
     }
 }
