@@ -152,6 +152,7 @@ fun ChannelPlayerScreen(
     val latestOnNext = rememberUpdatedState(onNext)
     var overlayCategory by remember { mutableStateOf<String?>(null) }
     var overlayQuery by remember { mutableStateOf("") }
+    var overlayCategoryFilter by remember { mutableStateOf("") }
 
     DisposableEffect(exo) {
         val listener = object : Player.Listener {
@@ -263,6 +264,12 @@ fun ChannelPlayerScreen(
         }
         failed = false; slept = false; userPaused = false; reconnectAttempt = 0
         retryPositionMs = 0L; lastReadyAt[0] = 0L; lastLoadedUrl[0] = current.url
+        // RTMP is not supported by ExoPlayer — fail immediately so the user sees the external-player
+        // option without burning through 3 retries and 30 seconds of spinner.
+        if (current.url.startsWith("rtmp://", ignoreCase = true) ||
+            current.url.startsWith("rtmps://", ignoreCase = true)) {
+            failed = true; return@LaunchedEffect
+        }
         val http = DefaultHttpDataSource.Factory()
             .setUserAgent(current.userAgent?.takeIf { it.isNotBlank() } ?: DEFAULT_UA)
             .setConnectTimeoutMs(8_000)
@@ -379,11 +386,15 @@ fun ChannelPlayerScreen(
                 Text("Sleep timer — press OK to resume", style = DsType.Title)
             }
             failed -> Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                val isRtmp = current.url.startsWith("rtmp://", ignoreCase = true) || current.url.startsWith("rtmps://", ignoreCase = true)
                 DsIcon(DsIcons.Warning, tint = DsColor.Coral, size = 40.dp)
                 Spacer(Modifier.height(10.dp))
-                Text("Can't play “${current.label}”", style = DsType.Title)
+                Text("“${current.label}”".let { "Can't play $it" }, style = DsType.Title)
                 Spacer(Modifier.height(4.dp))
-                Text("Press OK to retry · ↑/↓ for another channel · MENU to open externally", style = DsType.Meta)
+                if (isRtmp)
+                    Text("RTMP stream — press MENU to open in VLC/external player", style = DsType.Meta)
+                else
+                    Text("Press OK to retry · ↑/↓ for another channel · MENU to open externally", style = DsType.Meta)
             }
             reconnectAttempt > 0 -> Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
                 CircularProgressIndicator(color = DsColor.Amber, modifier = Modifier.size(48.dp))
@@ -414,8 +425,8 @@ fun ChannelPlayerScreen(
         }
 
         if (state.overlayOpen) {
-            ChannelOverlay(state, overlayFocus, overlayCategory, overlayQuery,
-                { overlayCategory = it }, { overlayQuery = it }, onJump)
+            ChannelOverlay(state, overlayFocus, overlayCategory, overlayQuery, overlayCategoryFilter,
+                { overlayCategory = it }, { overlayQuery = it }, { overlayCategoryFilter = it }, onJump)
         }
     }
 
@@ -552,12 +563,15 @@ private fun ChannelOverlay(
     firstFocus: FocusRequester,
     category: String?,
     query: String,
+    categoryFilter: String,
     onCategoryChange: (String?) -> Unit,
     onQueryChange: (String) -> Unit,
+    onCategoryFilterChange: (String) -> Unit,
     onJump: (Int) -> Unit,
 ) {
     val searchFocus = remember { FocusRequester() }
-    val categories = remember(state.channels) { state.channels.mapNotNull { it.group }.distinct() }
+    val groupSearchFocus = remember { FocusRequester() }
+    val categories = remember(state.channels) { state.channels.mapNotNull { it.group }.distinct().sorted() }
     val f = query.trim().lowercase()
     val filtered = remember(state.channels, category, f) {
         state.channels.withIndex().filter { (_, ch) ->
@@ -571,18 +585,30 @@ private fun ChannelOverlay(
         if (category != null || f.isNotEmpty()) runCatching { listState.scrollToItem(0) }
         else runCatching { listState.scrollToItem(focusRow.coerceAtLeast(0)) }
     }
+    // For large playlists with many groups, filter visible category chips to avoid scrolling through 300+.
+    val visibleCategories = remember(categories, categoryFilter) {
+        if (categoryFilter.isBlank()) categories
+        else categories.filter { it.lowercase().contains(categoryFilter.trim().lowercase()) }
+    }
 
     Box(Modifier.fillMaxHeight().width(420.dp).background(DsColor.Ink.copy(alpha = 0.96f))) {
         Column(Modifier.fillMaxSize().padding(16.dp)) {
-            DsTextField(query, { onQueryChange(it) }, "Search channels…", Modifier.fillMaxWidth().focusRequester(searchFocus).focusProperties { down = firstFocus })
+            DsTextField(query, { onQueryChange(it) }, "Search channels…", Modifier.fillMaxWidth().focusRequester(searchFocus).focusProperties { down = if (categories.size > 25) groupSearchFocus else firstFocus })
             Spacer(Modifier.height(6.dp))
             Text("◄ Search    ·    ▼ List", style = DsType.Caption)
             if (categories.isNotEmpty()) {
                 Spacer(Modifier.height(10.dp))
+                // When there are many groups (e.g. index.m3u has 300+ countries), show a filter
+                // field above the chip row so the user can type "India" instead of scrolling past 299 chips.
+                if (categories.size > 25) {
+                    DsTextField(categoryFilter, { onCategoryFilterChange(it) }, "Filter groups…",
+                        Modifier.fillMaxWidth().focusRequester(groupSearchFocus).focusProperties { down = firstFocus })
+                    Spacer(Modifier.height(6.dp))
+                }
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item { NavChip("All", null, active = category == null) { onCategoryChange(null) } }
-                    items(categories.size) { i ->
-                        val c = categories[i]
+                    item { NavChip("All", null, active = category == null) { onCategoryChange(null); onCategoryFilterChange("") } }
+                    items(visibleCategories.size) { i ->
+                        val c = visibleCategories[i]
                         NavChip(c, null, active = category == c) { onCategoryChange(c) }
                     }
                 }

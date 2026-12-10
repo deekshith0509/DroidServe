@@ -11,7 +11,7 @@ object TvPlaylist {
     private fun attr(line: String, name: String): String? =
         Regex("""$name="([^"]*)"""", RegexOption.IGNORE_CASE).find(line)?.groupValues?.get(1)?.trim()?.ifEmpty { null }
 
-    fun parse(text: String, max: Int = 20_000): List<StreamLink> {
+    fun parse(text: String, max: Int = 100_000): List<StreamLink> {
         val cleaned = text.removePrefix("\uFEFF")
         val out = ArrayList<StreamLink>()
         var title: String? = null; var group: String? = null; var logo: String? = null
@@ -20,7 +20,7 @@ object TvPlaylist {
         var linesScanned = 0
         for (raw in cleaned.lineSequence()) {
             if (out.size >= max) break
-            if (linesScanned++ >= 200_000) break
+            if (linesScanned++ >= 1_000_000) break
             val line = raw.trim(); if (line.isEmpty()) continue
             when {
                 line.startsWith("#EXTM3U", ignoreCase = true) ->

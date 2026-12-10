@@ -17,7 +17,7 @@ import java.net.URL
 object IptvCatalog {
     private const val API = "https://iptv-org.github.io/api"
     private const val PL = "https://iptv-org.github.io/iptv"
-    private const val MAX_BYTES = 16 * 1024 * 1024   // iptv-org "all channels"/country dumps are multi-MB
+    private const val MAX_BYTES = 64 * 1024 * 1024   // index.m3u is ~25MB; country/language dumps up to 50MB
 
     /** [builtin] entries load from `res/raw/<code>.m3u`; the rest fetch [url]. */
     data class Entry(val label: String, val url: String, val code: String = "", val builtin: Boolean = false)
