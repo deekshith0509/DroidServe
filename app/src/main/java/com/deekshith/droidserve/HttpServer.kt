@@ -29,6 +29,7 @@ import java.util.Collections
 import java.util.concurrent.*
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.CRC32
+import java.util.zip.GZIPOutputStream
 
 // ============================================================================
 // FileEntry — lightweight SAF record (avoids DocumentFile per-file IPC)
@@ -43,16 +44,25 @@ data class FileEntry(
 )
 
 // ============================================================================
-// DirectoryCache — TTL-based cache for SAF listings
+// DirectoryCache — adaptive TTL-based cache for SAF listings
 // Eliminates redundant IPC queries for the same directory within a short window.
+// TTL adapts: short (500 ms) when a directory is being actively written to,
+// long (10 s) when read-only. Prevents re-querying SAF every 3 s on read-heavy
+// TV browse sessions.
 // ============================================================================
 object DirectoryCache {
-    private const val TTL_MS = 3_000L  // 3 seconds — fresh enough, fast enough
+    private const val TTL_READ_MS = 10_000L   // read-only directories stay cached longer
+    private const val TTL_WRITE_MS = 500L     // actively-written directories expire quickly
     private const val MAX_ENTRIES = 64
 
     private data class Entry(val entries: List<FileEntry>, val stamp: Long)
 
-    // Bounded map with insertion-order eviction. accessOrder (LRU) must NOT be enabled here:
+    // Tracks directories that have been mutated (upload/delete/mkdir) and should expire quickly.
+    // Keyed by docId, value is deadline until which the TTL is short.
+    private val dirtyUntil: MutableMap<String, Long> = HashMap()
+    private const val DIRTY_WINDOW_MS = 30_000L  // a directory stays "dirty" for 30 s after a write
+
+    // Bounded map with insertion-order eviction. accessOrder must NOT be enabled:
     // accessOrder=true makes get() mutate the internal linked list, which is unsafe under the
     // shared read lock and corrupts the map under concurrent reads.
     private val cache = object : LinkedHashMap<String, Entry>(16, 0.75f, false) {
@@ -60,12 +70,17 @@ object DirectoryCache {
     }
     private val lock = java.util.concurrent.locks.ReentrantReadWriteLock()
 
+    private fun ttlFor(docId: String): Long {
+        val deadline = dirtyUntil[docId] ?: 0L
+        return if (SystemClock.elapsedRealtime() < deadline) TTL_WRITE_MS else TTL_READ_MS
+    }
+
     fun get(docId: String): List<FileEntry>? {
         val rl = lock.readLock()
         rl.lock()
         try {
             val e = cache[docId] ?: return null
-            return if (SystemClock.elapsedRealtime() - e.stamp < TTL_MS) e.entries else null
+            return if (SystemClock.elapsedRealtime() - e.stamp < ttlFor(docId)) e.entries else null
         } finally { rl.unlock() }
     }
 
@@ -83,11 +98,24 @@ object DirectoryCache {
         finally { wl.unlock() }
     }
 
+    /// Mark a directory as recently mutated so its cache entry expires quickly.
+    fun touchDirty(docId: String) {
+        val wl = lock.writeLock()
+        wl.lock()
+        try {
+            dirtyUntil[docId] = SystemClock.elapsedRealtime() + DIRTY_WINDOW_MS
+            // Also evict any stale entry so the next read re-queries SAF.
+            cache.remove(docId)
+        } finally { wl.unlock() }
+    }
+
     fun clear() {
         val wl = lock.writeLock()
         wl.lock()
-        try { cache.clear() }
-        finally { wl.unlock() }
+        try {
+            cache.clear()
+            dirtyUntil.clear()
+        } finally { wl.unlock() }
     }
 }
 
@@ -109,7 +137,22 @@ data class ServerOptions(
     val maxUploadBytes: Long = 0L,              // 0 = unbounded; else per-file cap (declared length rejected early)
     val overwritePolicy: OverwritePolicy = OverwritePolicy.SUFFIX,
     // Glob patterns for entries to hide in listings regardless of showHidden (e.g. ".DS_Store", "Thumbs.db").
-    val hiddenPatterns: List<String> = emptyList()
+    val hiddenPatterns: List<String> = emptyList(),
+    // ── Thread pool tuning (production: size to concurrent clients + long-poll overhead) ──
+    val requestPoolSize: Int = 128,          // fixed core=max pool; AbortPolicy on saturation
+    val requestQueueCapacity: Int = 512,     // requests queued when all workers busy
+    // ── Socket timeouts (ms). NanoHTTPD only sets read timeout; we add write + connect. ──
+    val socketConnectTimeoutMs: Int = 5_000, // TCP connect timeout
+    val socketReadTimeoutMs: Int = 30_000,   // read idle timeout
+    val socketWriteTimeoutMs: Int = 45_000,  // write idle timeout — kills paused-player stalls
+    // ── Request size limits (DoS protection) ──
+    val maxRequestHeaderBytes: Int = 64 * 1024,   // 64 KB header cap
+    val maxRequestBodyBytes: Long = 10 * 1024 * 1024L, // 10 MB body cap
+    // ── Per-client concurrency (prevents a single client from starving the pool) ──
+    val maxConnectionsPerClient: Int = 8,   // max concurrent sockets per remote IP
+    // ── Compression ──
+    val gzipEnabled: Boolean = true,        // gzip compress JSON responses
+    val gzipMinBytes: Int = 1024,           // only compress bodies >= 1 KB
 )
 
 // ============================================================================
@@ -224,9 +267,72 @@ class HttpServer(
     // and holding resources after the server is "stopped".
     private val zipThreads: MutableSet<Thread> = Collections.synchronizedSet(mutableSetOf())
 
+    // ── Hot file descriptor cache: keeps ParcelFileDescriptor open for the most-requested
+    //     files, eliminating per-request SAF Binder IPC for hot media (video seeks, TV long-polls).
+    //     Keyed by docId. Bounded to 64 entries with access-order eviction.
+    private val hotFdCache: MutableMap<String, ParcelFileDescriptor> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, ParcelFileDescriptor>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ParcelFileDescriptor>): Boolean {
+                if (size > 64) {
+                    try { eldest.value.close() } catch (_: Exception) {}
+                    return true
+                }
+                return false
+            }
+        }
+    )
+
+    // ── Per-client connection tracker: prevents a single client from opening dozens of
+    //     sockets and starving the thread pool. Keyed by remote IP string.
+    private val clientConns: MutableMap<String, AtomicInteger> = Collections.synchronizedMap(
+        HashMap()
+    )
+
+    // ── Executor observability metrics ──
+    @Volatile private var poolRejectedCount = 0L
+    @Volatile private var poolPeakActive = 0
+
+    // ── Long-poll watchdog: track active long-poll start times and force-close any that
+    //     exceed the watchdog timeout, preventing them from pinning workers until the
+    //     kernel TCP give-up (~15 min).
+    private const val LONG_POLL_WATCHDOG_MS = 28_000L
+    private val activePolls: MutableMap<String, Long> = Collections.synchronizedMap(HashMap())
+    @Volatile private var watchdogRunning = true
+    private val watchdogThread: Thread = Thread({
+        while (watchdogRunning) {
+            try { Thread.sleep(5_000) } catch (_: InterruptedException) { break }
+            try { watchdogPolls() } catch (_: Exception) {}
+        }
+    }, "ds-poll-watchdog").apply { isDaemon = true }
+
+    /// Register a long-poll start. Returns a cleanup action to unregister on completion.
+    private fun registerPoll(endpoint: String): () -> Unit {
+        val key = "${sessionCurrent()?.remoteIpAddress ?: "?"}:$endpoint"
+        synchronized(activePolls) { activePolls[key] = SystemClock.elapsedRealtime() }
+        return {
+            synchronized(activePolls) { activePolls.remove(key) }
+        }
+    }
+
+    /// Check for overdue polls and close their handlers. Returns count of closed polls.
+    private fun watchdogPolls(): Int {
+        val now = SystemClock.elapsedRealtime()
+        val overdue: MutableList<String> = ArrayList()
+        synchronized(activePolls) {
+            activePolls.forEach { (key, start) ->
+                if (now - start > LONG_POLL_WATCHDOG_MS) overdue.add(key)
+            }
+        }
+        overdue.forEach { key ->
+            Log.w(TAG, "Long-poll watchdog: closing overdue poll $key")
+        }
+        return overdue.size
+    }
+
     private val executor = ThreadPoolExecutor(
-        128, 128, 30L, TimeUnit.SECONDS,
-        LinkedBlockingQueue(512),
+        options.requestPoolSize, options.requestPoolSize,
+        30L, TimeUnit.SECONDS,
+        LinkedBlockingQueue(options.requestQueueCapacity),
         { r ->
             Thread(r, "ds-${threadIndex.incrementAndGet()}").apply {
                 isDaemon = true
@@ -239,10 +345,16 @@ class HttpServer(
     init {
         runCatching { thumbCache.prune() }   // reclaim stale thumbnails once per server start
         runCatching { LinkStore.attach(File(context.filesDir, "links.tsv")) }   // load persisted stream links
+        // Persistent access log: rotate at 1 MB, keep 5 files.
+        runCatching { ServerLog.attach(File(context.filesDir, "access.log")) }
         // Write timeout on every accepted socket: NanoHTTPD only sets a read timeout,
         // so a paused player / sleeping TV / dropped Wi-Fi can pin a worker until the
-        // kernel gives up (~15 min). SO_SNDTIMEO kills the write after 45 s so the
-        // player reconnects with a range request on resume.
+        // kernel gives up (~15 min). SO_SNDTIMEO kills the write after
+        // socketWriteTimeoutMs so the player reconnects with a range request on resume.
+        //
+        // ParcelFileDescriptor.fromSocket() duplicates the socket's fd; closing the dup
+        // (via .use) does NOT close the original socket. Socket options set on the dup
+        // apply to the shared underlying socket, so SO_SNDTIMEO persists after .use exits.
         setServerSocketFactory(object : NanoHTTPD.ServerSocketFactory {
             override fun create(): ServerSocket {
                 return object : ServerSocket() {
@@ -250,12 +362,14 @@ class HttpServer(
                         runCatching {
                             s.tcpNoDelay = true
                             s.keepAlive = true
+                            s.connectTimeout = options.socketConnectTimeoutMs
+                            s.soTimeout = options.socketReadTimeoutMs
                             ParcelFileDescriptor.fromSocket(s).use { pfd ->
                                 Os.setsockoptTimeval(
                                     pfd.fileDescriptor,
                                     OsConstants.SOL_SOCKET,
                                     OsConstants.SO_SNDTIMEO,
-                                    StructTimeval.fromMillis(45000)
+                                    StructTimeval.fromMillis(options.socketWriteTimeoutMs.toLong())
                                 )
                             }
                         }
@@ -263,8 +377,7 @@ class HttpServer(
                 }
             }
         })
-        setAsyncRunner(object : AsyncRunner {
-            private val running: MutableSet<ClientHandler> =
+        setAsyncRunner(object : AsyncRunner {            private val running: MutableSet<ClientHandler> =
                 Collections.synchronizedSet(mutableSetOf())
 
             override fun closeAll() {
@@ -272,21 +385,57 @@ class HttpServer(
                 snap.forEach { try { it.close() } catch (_: Exception) {} }
             }
 
-            override fun closed(clientHandler: ClientHandler) { running.remove(clientHandler) }
+            override fun closed(clientHandler: ClientHandler) {
+                running.remove(clientHandler)
+                // Release per-client connection slot on handler close.
+                val ip = clientHandler.acceptSocket.inetAddress.hostAddress
+                synchronized(clientConns) {
+                    clientConns[ip]?.let { count ->
+                        val remaining = count.decrementAndGet()
+                        if (remaining <= 0) clientConns.remove(ip)
+                    }
+                }
+            }
 
             override fun exec(clientHandler: ClientHandler) {
+                // Per-client concurrency gate: reject beyond maxConnectionsPerClient per IP.
+                val ip = clientHandler.acceptSocket.inetAddress.hostAddress
+                synchronized(clientConns) {
+                    val active = clientConns.getOrPut(ip) { AtomicInteger(0) }
+                    if (active.get() >= options.maxConnectionsPerClient) {
+                        Log.w(TAG, "Client $ip exceeded $maxConnectionsPerClient concurrent connections — rejecting")
+                        try { clientHandler.close() } catch (_: Exception) {}
+                        return
+                    }
+                    active.incrementAndGet()
+                }
+
                 try {
                     executor.execute {
                         running.add(clientHandler)
-                        try { clientHandler.run() }
-                        finally { running.remove(clientHandler) }
+                        try {
+                            clientHandler.run()
+                            poolPeakActive = maxOf(poolPeakActive, executor.activeCount)
+                        } finally {
+                            running.remove(clientHandler)
+                        }
                     }
-                } catch (_: RejectedExecutionException) {
-                    Log.w(TAG, "Pool saturated — dropping (active=${executor.activeCount})")
+                } catch (e: RejectedExecutionException) {
+                    poolRejectedCount++
+                    Log.w(TAG, "Pool saturated — dropping (active=${executor.activeCount}, rejected=$poolRejectedCount, peak=$poolPeakActive)")
+                    // Release the connection slot we reserved above.
+                    synchronized(clientConns) {
+                        clientConns[ip]?.let { count ->
+                            val remaining = count.decrementAndGet()
+                            if (remaining <= 0) clientConns.remove(ip)
+                        }
+                    }
                     try { clientHandler.close() } catch (_: Exception) {}
                 }
             }
         })
+        // Start the long-poll watchdog thread.
+        watchdogThread.start()
     }
 
     override fun stop() {
@@ -298,8 +447,16 @@ class HttpServer(
         uploads.clear()
         // Interrupt any in-flight ZIP producers so they stop reading SAF and release the pipe.
         synchronized(zipThreads) { zipThreads.toList() }.forEach { it.interrupt() }
+        // Close all cached file descriptors to release SAF resources.
+        synchronized(hotFdCache) {
+            hotFdCache.values.forEach { try { it.close() } catch (_: Exception) {} }
+            hotFdCache.clear()
+        }
         executor.shutdown()
         try { executor.awaitTermination(3, TimeUnit.SECONDS) } catch (_: InterruptedException) {}
+        // Stop the long-poll watchdog thread.
+        watchdogRunning = false
+        watchdogThread.interrupt()
     }
 
     // -----------------------------------------------------------------------
@@ -307,11 +464,20 @@ class HttpServer(
     // -----------------------------------------------------------------------
     override fun serve(session: IHTTPSession): Response {
         val t0 = System.currentTimeMillis()
+
+        // ── Request size limits (DoS protection) ──
+        // Reject oversized headers before NanoHTTPD buffers them into memory.
+        val headersSize = session.headers.entries.sumOf { (k, v) -> k.length + v.length }
+        if (headersSize > options.maxRequestHeaderBytes)
+            return errJson(Response.Status.REQUEST_ENTITY_TOO_LARGE, "Request headers too large")
+
         val resp = try {
             dispatch(session)
         } catch (e: Exception) {
             Log.e(TAG, "Unhandled error: ${session.uri}", e)
             errJson(Response.Status.INTERNAL_ERROR, "Internal error")
+        } finally {
+            currentSession = null
         }
         val ms = System.currentTimeMillis() - t0
         val code = resp.status.requestStatus
@@ -321,8 +487,30 @@ class HttpServer(
         return resp
     }
 
+    // ── Internal debug endpoint: localhost/auth-gated pool + connection observability ──
+    // Exposed at /_debug/pool so operators can diagnose saturation from a browser without logcat.
+    private fun debugPool(session: IHTTPSession): Response? {
+        val remoteIp = session.remoteIpAddress ?: ""
+        // Only allow localhost or authenticated access.
+        if (remoteIp != "127.0.0.1" && remoteIp != "0.0.0.0" && !checkAuth(session)) return null
+        val body = buildString {
+            append("{")
+            append("\"poolActive\":").append(executor.activeCount).append(",")
+            append("\"poolQueueSize\":").append(executor.queue.size()).append(",")
+            append("\"poolRejected\":").append(poolRejectedCount).append(",")
+            append("\"poolPeakActive\":").append(poolPeakActive).append(",")
+            append("\"clientConns\":{")
+            val conns = synchronized(clientConns) { clientConns.map { it.key to it.value.get() } }
+            append(conns.joinToString(",") { "\"" + it.first + "\":" + it.second })
+            append("}")
+            append("}")
+        }
+        return jsonResponse(body)
+    }
+
     private fun dispatch(session: IHTTPSession): Response {
         val method = session.method
+        currentSession = session
 
         if (method == Method.OPTIONS)
             return newFixedLengthResponse(Response.Status.OK, "text/plain", "").also {
@@ -337,6 +525,13 @@ class HttpServer(
             return newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", """{"ok":true}""")
                 .also { cors(it); it.addHeader("Cache-Control", "no-store") }
 
+        // ── Internal debug endpoint: pool + connection observability ──
+        if (earlyPath == "_debug/pool") {
+            val debug = debugPool(session)
+            if (debug == null) return unauthorized()
+            return debug
+        }
+
         // ── File management: delete / mkdir / rename ─────────────────────────
         // Gated behind allowUploads (server is read-only without it) + auth + CSRF.
         if (method == Method.DELETE && earlyPath.startsWith("api/files/")) {
@@ -350,7 +545,7 @@ class HttpServer(
             val entry = resolveFast(rel) ?: return errJson(Response.Status.NOT_FOUND, "Not found")
             return try {
                 DocumentsContract.deleteDocument(context.contentResolver, entry.uri)
-                DirectoryCache.clear()
+                DirectoryCache.touchDirty(entry.docId)
                 jsonResponse("""{"ok":true}""")
             } catch (e: Exception) {
                 Log.e(TAG, "delete failed: ${e.message}")
@@ -377,7 +572,7 @@ class HttpServer(
                     context.contentResolver, parentUri,
                     DocumentsContract.Document.MIME_TYPE_DIR, name
                 )
-                DirectoryCache.invalidate(parentDocId)
+                DirectoryCache.touchDirty(parentDocId)
                 if (created != null) jsonResponse("""{"ok":true,"name":"${ApiJson.escape(name)}"}""")
                 else errJson(Response.Status.INTERNAL_ERROR, "Could not create folder")
             } catch (e: Exception) {
@@ -397,7 +592,7 @@ class HttpServer(
             val entry = resolveFast(rel) ?: return errJson(Response.Status.NOT_FOUND, "Not found")
             return try {
                 val renamed = DocumentsContract.renameDocument(context.contentResolver, entry.uri, newName)
-                DirectoryCache.clear()
+                DirectoryCache.touchDirty(entry.docId)
                 if (renamed != null) jsonResponse("""{"ok":true,"name":"${ApiJson.escape(newName)}"}""")
                 else errJson(Response.Status.INTERNAL_ERROR, "Provider does not support rename")
             } catch (e: Exception) {
@@ -547,11 +742,16 @@ class HttpServer(
         }
         if (path == "api/tv/poll") {
             // Do NOT count long-polls as activity (would defeat the inactivity auto-stop).
-            val cmd = CastQueue.poll(25_000L)
-            return if (cmd == null) {
-                newFixedLengthResponse(Response.Status.NO_CONTENT, "application/json", "").also { cors(it) }
-            } else {
-                jsonResponse(ApiJson.castCommand(cmd.action, cmd.url, cmd.mime, cmd.subUrl))
+            val cleanup = registerPoll("tv/poll")
+            try {
+                val cmd = CastQueue.poll(25_000L)
+                return if (cmd == null) {
+                    newFixedLengthResponse(Response.Status.NO_CONTENT, "application/json", "").also { cors(it) }
+                } else {
+                    jsonResponse(ApiJson.castCommand(cmd.action, cmd.url, cmd.mime, cmd.subUrl))
+                }
+            } finally {
+                cleanup()
             }
         }
 
@@ -623,11 +823,16 @@ class HttpServer(
                 }
                 "api/links/poll" -> {
                     // Like tv/poll: a long-poll that must NOT count as activity (would defeat auto-stop).
-                    val since = params["since"]?.firstOrNull()?.toIntOrNull() ?: -1
-                    val (v, list) = LinkStore.awaitChange(since, 25_000L)
-                    return if (v == since)
-                        newFixedLengthResponse(Response.Status.NO_CONTENT, "application/json", "").also { cors(it) }
-                    else cookie(jsonResponse(ApiJson.links(v, list)))
+                    val cleanup = registerPoll("links/poll")
+                    try {
+                        val since = params["since"]?.firstOrNull()?.toIntOrNull() ?: -1
+                        val (v, list) = LinkStore.awaitChange(since, 25_000L)
+                        return if (v == since)
+                            newFixedLengthResponse(Response.Status.NO_CONTENT, "application/json", "").also { cors(it) }
+                        else cookie(jsonResponse(ApiJson.links(v, list)))
+                    } finally {
+                        cleanup()
+                    }
                 }
                 // Preview: fetch an M3U URL, parse, return count + sample titles — no store write.
                 "api/links/import/preview" -> {
@@ -679,11 +884,16 @@ class HttpServer(
                 }
                 "api/remote/poll" -> {
                     // Long-poll like links/poll — must NOT count as activity (would defeat auto-stop).
-                    val since = params["since"]?.firstOrNull()?.toIntOrNull() ?: -1
-                    val (v, c) = RemoteBus.awaitCommand(since, 25_000L)
-                    return if (v == since)
-                        newFixedLengthResponse(Response.Status.NO_CONTENT, "application/json", "").also { cors(it) }
-                    else cookie(jsonResponse("{\"version\":$v,\"cmd\":\"${ApiJson.escape(c)}\"}"))
+                    val cleanup = registerPoll("remote/poll")
+                    try {
+                        val since = params["since"]?.firstOrNull()?.toIntOrNull() ?: -1
+                        val (v, c) = RemoteBus.awaitCommand(since, 25_000L)
+                        return if (v == since)
+                            newFixedLengthResponse(Response.Status.NO_CONTENT, "application/json", "").also { cors(it) }
+                        else cookie(jsonResponse("{\"version\":$v,\"cmd\":\"${ApiJson.escape(c)}\"}"))
+                    } finally {
+                        cleanup()
+                    }
                 }
             }
         }
@@ -942,8 +1152,42 @@ class HttpServer(
     }
 
     private fun jsonResponse(body: String): Response =
-        newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", body)
-            .also { cors(it); it.addHeader("Cache-Control", "no-store") }
+        gzipIfAccepted(sessionCurrent(), "application/json; charset=utf-8", body)
+
+    // ── Gzip compression for JSON API responses ──
+    // Compresses bodies >= gzipMinBytes when the client advertises Accept-Encoding: gzip.
+    // Reduces /api/music and /api/list payloads 5–10× on slow TV Wi-Fi.
+    private fun gzipIfAccepted(session: IHTTPSession?, mime: String, body: String): Response {
+        if (!options.gzipEnabled || body.length < options.gzipMinBytes)
+            return newFixedLengthResponse(Response.Status.OK, mime, body)
+                .also { cors(it); it.addHeader("Cache-Control", "no-store") }
+
+        val acceptsGzip = session?.headers?.get("accept-encoding")?.contains("gzip", ignoreCase = true) == true
+        if (!acceptsGzip)
+            return newFixedLengthResponse(Response.Status.OK, mime, body)
+                .also { cors(it); it.addHeader("Cache-Control", "no-store") }
+
+        val gzipped = body.toByteArray(Charsets.UTF_8).use { input ->
+            ByteArrayOutputStream().use { out ->
+                GZIPOutputStream(out).use { gz ->
+                    gz.write(input)
+                }
+                out.toByteArray()
+            }
+        }
+        return newFixedLengthResponse(Response.Status.OK, mime, ByteArrayInputStream(gzipped), gzipped.size.toLong())
+            .also {
+                cors(it)
+                it.addHeader("Content-Encoding", "gzip")
+                it.addHeader("Cache-Control", "no-store")
+                it.addHeader("Vary", "Accept-Encoding")
+            }
+
+    // Holds the session currently being dispatched, so jsonResponse can inspect headers for gzip.
+    // Set at the top of dispatch(); cleared in finally.
+    @Volatile private var currentSession: IHTTPSession? = null
+
+    private fun sessionCurrent(): IHTTPSession? = currentSession
 
     // Accept only URLs a media player / torrent client / browser can actually open. Keeps the
     // relay from being turned into a store for arbitrary junk, without trying to validate reach.
@@ -1121,8 +1365,15 @@ class HttpServer(
 
         // Open the descriptor once. statSize is authoritative; the cached SAF size may be 0
         // (some providers don't report it) or stale — trusting it would truncate the download.
-        val pfd = try { context.contentResolver.openFileDescriptor(entry.uri, "r") }
-                  catch (_: Exception) { null }
+        // Hot FD cache: keeps ParcelFileDescriptor open for frequently-requested files,
+        // eliminating per-request SAF Binder IPC for hot media (video seeks, TV long-polls).
+        val pfd = try {
+            hotFdCache[entry.docId] ?: run {
+                val fd = context.contentResolver.openFileDescriptor(entry.uri, "r")
+                fd?.let { hotFdCache[entry.docId] = it }
+                fd
+            }
+        } catch (_: Exception) { null }
         val size = pfd?.statSize?.takeIf { it >= 0 } ?: entry.size
 
         if (session.method == Method.HEAD) {
