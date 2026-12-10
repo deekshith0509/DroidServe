@@ -90,7 +90,7 @@ class DroidServeClient(
                 MusicAlbum(
                     path = a.optString("path"),
                     name = a.optString("name"),
-                    cover = baseUrl + a.optString("cover"),
+                    cover = a.optString("cover").takeIf { it.isNotEmpty() }?.let { baseUrl + it } ?: "",
                     songs = songs
                 )
             )

@@ -5,6 +5,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -839,10 +842,14 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         val guide = p.channels.firstNotNullOfOrNull { it.tvgUrl }
         val wanted = p.channels.mapNotNull { it.tvgId }.toSet()
         viewModelScope.launch {
-            val rows = p.channels.mapIndexed { i, ch ->
-                val nn = if (guide != null && !ch.tvgId.isNullOrBlank())
-                    runCatching { Epg.nowNextFor(guide, ch.tvgId, wanted) }.getOrNull() else null
-                GuideRow(i, ch, nn)
+            val rows = coroutineScope {
+                p.channels.mapIndexed { i, ch ->
+                    async(Dispatchers.IO) {
+                        val nn = if (guide != null && !ch.tvgId.isNullOrBlank())
+                            runCatching { Epg.nowNextFor(guide, ch.tvgId, wanted) }.getOrNull() else null
+                        GuideRow(i, ch, nn)
+                    }
+                }.awaitAll()
             }
             (_screen.value as? UiScreen.EpgGuide)?.let { _screen.value = it.copy(rows = rows, loading = false) }
         }
@@ -994,6 +1001,8 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         apkJob = viewModelScope.launch {
             try {
                 val dir = java.io.File(getApplication<Application>().cacheDir, "apk")
+                // Clean up stale APKs from previous downloads before writing a new one.
+                dir.mkdirs(); dir.listFiles()?.forEach { it.delete() }
                 val dest = java.io.File(dir, entry.name.replace(Regex("[^A-Za-z0-9._-]"), "_"))
                 withContext(Dispatchers.IO) {
                     val c = client ?: run {
@@ -1223,7 +1232,10 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
 
     // Returning to the picker must show the servers we already know about, not an empty list
     // (mDNS won't necessarily re-announce immediately, and we don't auto-rescan on every back).
-    private fun backToDiscovery() = discoveryScreen()
+    private fun backToDiscovery(): UiScreen {
+        folderFocus.clear()
+        return discoveryScreen()
+    }
 
     override fun onCleared() {
         pollJob?.cancel()
@@ -1234,6 +1246,8 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         reportJob?.cancel()
         apkJob?.cancel()
         browseJob?.cancel()
+        scanJob?.cancel()
+        lastApkFile?.delete()
         super.onCleared()
     }
 }

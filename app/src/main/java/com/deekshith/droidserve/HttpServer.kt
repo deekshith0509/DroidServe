@@ -171,6 +171,7 @@ class HttpServer(
         private const val TAG = "DroidServe"
         private const val PIPE_BUFFER    = 2_097_152  // 2 MB pipe for ZIP streaming
         private const val COOKIE_NAME    = "ds_session"
+        private const val UPLOAD_IDLE_TTL_MS = 3_600_000L  // reap resumable sessions idle > 1h
 
         // Inline MIME prefixes — precomputed set for O(1) lookup
         private val INLINE_PREFIXES = arrayOf("image/", "video/", "audio/", "text/")
@@ -230,7 +231,6 @@ class HttpServer(
 
     private val uploads = ConcurrentHashMap<String, Upload>()
     private val uploadIdSeq = java.security.SecureRandom()
-    private val UPLOAD_IDLE_TTL_MS = 60L * 60L * 1000L   // reap resumable sessions idle > 1h
 
     private val threadIndex = AtomicInteger(0)
 
@@ -1975,9 +1975,13 @@ class HttpServer(
     }
 
     private fun constantTimeEquals(a: ByteArray, b: ByteArray): Boolean {
-        if (a.size != b.size) return false
-        var diff = 0
-        for (i in a.indices) diff = diff or (a[i].toInt() xor b[i].toInt())
+        val len = maxOf(a.size, b.size)
+        var diff = a.size xor b.size  // non-zero if lengths differ, without early-exit
+        for (i in 0 until len) {
+            val ai = if (i < a.size) a[i].toInt() else 0
+            val bi = if (i < b.size) b[i].toInt() else 0
+            diff = diff or (ai xor bi)
+        }
         return diff == 0
     }
 
@@ -2024,7 +2028,10 @@ class HttpServer(
     }
 
     private fun cors(r: Response) {
-        r.addHeader("Access-Control-Allow-Origin", "*")
+        // When auth is enabled, reflect the request's Origin instead of wildcard — wildcard +
+        // credentials allows any page on the LAN to read user files via a cross-origin request.
+        val origin = if (authNeeded()) currentSession.get()?.headers?.get("origin") ?: "*" else "*"
+        r.addHeader("Access-Control-Allow-Origin", origin)
         r.addHeader("Access-Control-Allow-Methods",
             if (options.allowUploads) "GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE" else "GET, HEAD, OPTIONS")
         r.addHeader("Access-Control-Allow-Headers",
@@ -2415,6 +2422,7 @@ class ServerForegroundService : Service() {
         try { srv?.stop() } catch (_: Exception) {}
         releaseLocks()
         DirectoryCache.clear()
+        ServerLog.detach()
         ServerStateHolder.onStopped()
         getSharedPreferences(PREF_FILE, MODE_PRIVATE).edit().putBoolean(KEY_WAS_RUNNING, false).apply()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -2496,7 +2504,7 @@ class ServerForegroundService : Service() {
                 try {
                     DatagramSocket().use { s ->
                         s.broadcast = true
-                        s.send(DatagramPacket(payload, payload.size, bcast, currentPort))
+                        s.send(DatagramPacket(payload, payload.size, bcast, 9)) // UDP discard port (RFC 863)
                     }
                 } catch (_: Exception) {}
                 delay(12_000)
