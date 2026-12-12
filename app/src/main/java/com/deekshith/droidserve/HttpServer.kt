@@ -1143,6 +1143,16 @@ class HttpServer(
             }
     }
 
+    // gzipIfAccepted compresses JSON bodies itself (honouring gzipMinBytes + the Accept-Encoding
+    // check). NanoHTTPD's own execute() ALSO gzips any text/*|/json response whose client accepts
+    // it — and it overwrites per-response setGzipEncoding() right before send(), so the only way to
+    // stop it is this hook. Declining /json here prevents the double-gzip (two Content-Encoding:gzip
+    // layers) that made native clients fail to parse; HTML/other keep NanoHTTPD's default gzip.
+    override fun useGzipWhenAccepted(r: Response): Boolean {
+        if (r.mimeType?.contains("/json", ignoreCase = true) == true) return false
+        return super.useGzipWhenAccepted(r)
+    }
+
     // Holds the session currently being dispatched per-thread, so jsonResponse can inspect headers for gzip.
     private val currentSession = ThreadLocal<IHTTPSession?>()
 
