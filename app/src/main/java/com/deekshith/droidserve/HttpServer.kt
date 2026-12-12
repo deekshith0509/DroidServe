@@ -267,21 +267,6 @@ class HttpServer(
     // and holding resources after the server is "stopped".
     private val zipThreads: MutableSet<Thread> = Collections.synchronizedSet(mutableSetOf())
 
-    // ── Hot file descriptor cache: keeps ParcelFileDescriptor open for the most-requested
-    //     files, eliminating per-request SAF Binder IPC for hot media (video seeks, TV long-polls).
-    //     Keyed by docId. Bounded to 64 entries with access-order eviction.
-    private val hotFdCache: MutableMap<String, ParcelFileDescriptor> = Collections.synchronizedMap(
-        object : LinkedHashMap<String, ParcelFileDescriptor>(64, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ParcelFileDescriptor>): Boolean {
-                if (size > 64) {
-                    try { eldest.value.close() } catch (_: Exception) {}
-                    return true
-                }
-                return false
-            }
-        }
-    )
-
     // ── Executor observability metrics ──
     @Volatile private var poolRejectedCount = 0L
     @Volatile private var poolPeakActive = 0
@@ -412,11 +397,6 @@ class HttpServer(
         uploads.clear()
         // Interrupt any in-flight ZIP producers so they stop reading SAF and release the pipe.
         synchronized(zipThreads) { zipThreads.toList() }.forEach { it.interrupt() }
-        // Close all cached file descriptors to release SAF resources.
-        synchronized(hotFdCache) {
-            hotFdCache.values.forEach { try { it.close() } catch (_: Exception) {} }
-            hotFdCache.clear()
-        }
         executor.shutdown()
         try { executor.awaitTermination(3, TimeUnit.SECONDS) } catch (_: InterruptedException) {}
         // Stop the long-poll watchdog thread.
@@ -1332,16 +1312,14 @@ class HttpServer(
         val etag = "\"${entry.lastModified.toString(16)}-${entry.size.toString(16)}\""
         if (session.headers["if-none-match"] == etag) return notModified(etag, entry.lastModified)
 
-        // Open the descriptor once. statSize is authoritative; the cached SAF size may be 0
-        // (some providers don't report it) or stale — trusting it would truncate the download.
-        // Hot FD cache: keeps ParcelFileDescriptor open for frequently-requested files,
-        // eliminating per-request SAF Binder IPC for hot media (video seeks, TV long-polls).
+        // Open a FRESH descriptor per request. Each response below takes ownership of this pfd and
+        // closes it when its body stream finishes. A descriptor must NOT be shared/cached across
+        // requests: the response stream closes it, and a single fd has one file offset — concurrent
+        // range reads (which every video player issues) would read a closed fd (EBADF → "Cannot
+        // seek file" 500) or clobber each other's seek position. statSize is authoritative; the
+        // cached SAF size may be 0 (some providers don't report it) or stale.
         val pfd = try {
-            hotFdCache[entry.docId] ?: run {
-                val fd = context.contentResolver.openFileDescriptor(entry.uri, "r")
-                fd?.let { hotFdCache[entry.docId] = it }
-                fd
-            }
+            context.contentResolver.openFileDescriptor(entry.uri, "r")
         } catch (_: Exception) { null }
         val size = pfd?.statSize?.takeIf { it >= 0 } ?: entry.size
 
