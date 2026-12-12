@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- Install APKs served by the phone via the system installer (unknown-sources flow) -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Media3/ExoPlayer acquires a WakeLock to keep playback alive; missing = SecurityException crash -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- Touchscreen not required — this is a TV / D-pad app -->
     <uses-feature
