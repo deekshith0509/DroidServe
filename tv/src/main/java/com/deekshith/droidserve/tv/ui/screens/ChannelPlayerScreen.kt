@@ -295,6 +295,23 @@ fun ChannelPlayerScreen(
         if (retryPositionMs > 3_000L && !exo.isCurrentMediaItemDynamic) exo.seekTo(retryPositionMs)
     }
 
+    // Buffering stall watchdog: if no buffer progress in 10 s while STATE_BUFFERING, the
+    // phone's SAF read has stalled (or the range response hung). Trigger the standard retry
+    // path so the player self-heals without waiting the full 30 s read timeout.
+    // Keyed on playerState+retryCtr so it restarts on every new buffering session.
+    LaunchedEffect(playerState, retryCtr) {
+        if (playerState != Player.STATE_BUFFERING) return@LaunchedEffect
+        val posSnapshot = exo.bufferedPosition
+        delay(10_000L)
+        if (playerState != Player.STATE_BUFFERING) return@LaunchedEffect
+        if (exo.bufferedPosition - posSnapshot < 50_000L) {
+            val pos = exo.currentPosition
+            if (pos > 3_000L) retryPositionMs = pos
+            val attempt = retryBudget.error(android.os.SystemClock.elapsedRealtime())
+            if (attempt != null) reconnectAttempt = attempt else { failed = true; reconnectAttempt = 0 }
+        }
+    }
+
     // Auto-retry after 60 s in the failed state so the player self-heals when the phone wakes
     // from Doze without requiring user interaction (network-change callbacks only fire when the
     // TV's own connectivity changes, not when the remote phone server becomes reachable again).
@@ -346,7 +363,9 @@ fun ChannelPlayerScreen(
                     retryCtr++; return@onPreviewKeyEvent true
                 }
                 digitOf(code)?.let { onDigit(it); return@onPreviewKeyEvent true }
-                val isVod = exo.playbackState == Player.STATE_READY && !exo.isCurrentMediaItemDynamic
+                // Allow seeking in both READY and BUFFERING states; duration > 0 means the
+                // container header was parsed so the file is a fixed-length asset, not live.
+                val isVod = exo.duration > 0L && !exo.isCurrentMediaItemDynamic
                 when (code) {
                     KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_UP -> { onPrev(); true }
                     KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_CHANNEL_DOWN -> { onNext(); true }
