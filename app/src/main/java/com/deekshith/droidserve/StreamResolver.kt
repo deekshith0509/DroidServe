@@ -47,23 +47,32 @@ object StreamResolver {
                 // contain ".mkv" in its path, so trusting the extension hands an HTML page to the
                 // player (which then bounces straight back out, looking like a crash).
                 val ctype = (conn.contentType ?: "").lowercase()
+                val fetchedUrl = conn.url.toString()
                 when {
                     // mpegurl first — "audio/x-mpegurl" would otherwise match the audio/ branch and
                     // skip the body peek that tells an HLS stream from an IPTV channel list.
                     ctype.contains("mpegurl") -> {
                         val body = conn.inputStream.use { readCapped(it, MAX_M3U) }
-                        classifyM3u(url, body, maxEntries)
+                        classifyM3u(fetchedUrl, body, maxEntries)
                     }
                     ctype.startsWith("video/") || ctype.startsWith("audio/") || ctype.contains("dash+xml") ->
                         Outcome.Single(url, null, true)                  // already a direct stream
-                    ctype.contains("html") || ctype.contains("xml") || ctype.isEmpty() -> {
+                    ctype.contains("octet-stream") -> conn.inputStream.buffered().use { input ->
+                        input.mark(4096)
+                        val prefix = readCapped(input, 4096)
+                        if (LinkClassifier.looksLikeM3u(prefix)) {
+                            input.reset()
+                            classifyM3u(fetchedUrl, readCapped(input, MAX_M3U), maxEntries)
+                        } else Outcome.Single(fetchedUrl, null, true)
+                    }
+                    ctype.contains("html") || ctype.contains("xml") || ctype.startsWith("text/") || ctype.isEmpty() -> {
                         val body = conn.inputStream.use { readCapped(it, MAX_M3U) }
                         // A server that mislabels an .m3u as text/plain or html — sniff the body.
-                        if (LinkClassifier.looksLikeM3u(body)) classifyM3u(url, body, maxEntries)
+                        if (LinkClassifier.looksLikeM3u(body)) classifyM3u(fetchedUrl, body, maxEntries)
                         else {
-                            val media = extractMediaUrl(body, url)
+                            val media = extractMediaUrl(body, fetchedUrl)
                             if (media != null) {
-                                val ok = probePlayable(media, url)
+                                val ok = probePlayable(media, fetchedUrl)
                                 Outcome.Single(media, extractTitle(body), ok)
                             } else Outcome.Single(url, extractTitle(body), false)
                         }
@@ -84,8 +93,8 @@ object StreamResolver {
         when (LinkClassifier.classify(body)) {
             LinkClassifier.Kind.COLLECTION -> {
                 val entries = PlaylistImport.parse(body, maxEntries)
+                    .map { it.copy(url = absolutize(it.url, url), logo = it.logo?.let { lg -> absolutize(lg, url) }, tvgUrl = it.tvgUrl?.let { guide -> absolutize(guide, url) }) }
                     .filter { isSupportedLink(it.url) }
-                    .map { it.copy(url = absolutize(it.url, url), logo = it.logo?.let { lg -> absolutize(lg, url) }) }
                 if (entries.size >= 2) Outcome.Collection(entries) else Outcome.Single(url, null, true)
             }
             else -> Outcome.Single(url, null, true)   // HLS stream or single entry → play the URL as-is
@@ -96,7 +105,7 @@ object StreamResolver {
         // Collect candidates in priority tiers; first non-empty tier wins.
         val candidates = linkedSetOf<String>()
         fun add(raw: String?) {
-            val t = raw?.trim().orEmpty()
+            val t = raw?.let { unescapeHtml(it, decodePercent = false) }?.trim().orEmpty()
             if (t.isEmpty()) return
             if (Regex("\\.(js|css)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(t)) return
             candidates.add(absolutize(t, baseUrl))
@@ -179,7 +188,7 @@ object StreamResolver {
         }.first()
     }
 
-    private fun unescapeHtml(s: String): String {
+    private fun unescapeHtml(s: String, decodePercent: Boolean = true): String {
         var t = s.replace("\\/", "/")
         // unicode escapes
         t = Regex("""\\u([0-9a-fA-F]{4})""").replace(t) { m ->
@@ -188,7 +197,7 @@ object StreamResolver {
         // html entities
         t = t.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">")
         // percent
-        t = try { java.net.URLDecoder.decode(t, "UTF-8") } catch (_: Exception) { t }
+        if (decodePercent) t = try { java.net.URLDecoder.decode(t, "UTF-8") } catch (_: Exception) { t }
         return t
     }
 

@@ -51,9 +51,11 @@ object LinkStore {
     fun add(url: String, label: String? = null, playable: Boolean = true): Pair<Int, List<Link>> = synchronized(lock) {
         val clean = sanitize(url)
         if (clean.isNotEmpty()) {
+            val existing = links.firstOrNull { it.url == clean }
             links.removeAll { it.url == clean }
-            val lbl = sanitize(label.orEmpty()).ifEmpty { sanitize(labelFor(clean)) }.ifEmpty { clean.take(60) }
-            links.add(0, Link(nextId(), clean, lbl, System.currentTimeMillis(), playable))
+            val lbl = sanitize(label.orEmpty()).ifEmpty { existing?.label.orEmpty() }.ifEmpty { sanitize(labelFor(clean)) }.ifEmpty { clean.take(60) }
+            links.add(0, existing?.copy(id = nextId(), label = lbl, addedAt = System.currentTimeMillis(), playable = playable)
+                ?: Link(nextId(), clean, lbl, System.currentTimeMillis(), playable))
             while (links.size > CAP) links.removeAt(links.size - 1)
             bump()
         }
@@ -66,7 +68,14 @@ object LinkStore {
      * The batch is prepended in original M3U order (first channel first), so a playlist appears
      * on the TV in the same sequence as the source file — not reversed.
      */
-    fun addBatch(items: List<NewLink>, group: String? = null): Pair<Int, List<Link>> = synchronized(lock) {
+    fun addBatch(items: List<NewLink>, group: String? = null): Pair<Int, List<Link>> =
+        storeBatch(items, group, replaceGroup = false)
+
+    /** Atomically replace a validated playlist group. An empty batch intentionally clears it. */
+    fun replaceGroup(items: List<NewLink>, group: String): Pair<Int, List<Link>> =
+        storeBatch(items, group, replaceGroup = true)
+
+    private fun storeBatch(items: List<NewLink>, group: String?, replaceGroup: Boolean): Pair<Int, List<Link>> = synchronized(lock) {
         val grp = group?.let { sanitize(it) }?.ifEmpty { null }
         fun opt(s: String?) = s?.let { sanitize(it) }?.ifEmpty { null }
 
@@ -82,6 +91,7 @@ object LinkStore {
         uniqueItems.reverse()   // restore original order
 
         if (uniqueItems.isEmpty()) {
+            if (replaceGroup && links.removeAll { it.group == grp }) bump()
             return@synchronized version to ArrayList(links)
         }
 
@@ -93,7 +103,7 @@ object LinkStore {
                 opt(item.logo), opt(item.tvgId), opt(item.userAgent), opt(item.referrer), opt(item.tvgUrl))
         }
         val newUrlSet = newLinks.map { it.url }.toSet()
-        links.removeAll { it.url in newUrlSet }
+        links.removeAll { it.url in newUrlSet || (replaceGroup && it.group == grp) }
         links.addAll(0, newLinks)
 
         while (links.size > CAP) links.removeAt(links.size - 1)

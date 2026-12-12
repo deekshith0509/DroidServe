@@ -314,3 +314,19 @@ private fun base64(data: ByteArray): String {
     }
     return out.toString()
 }
+
+/** Bound compressed image bytes before decoding, including responses without Content-Length. */
+internal fun InputStream.readBoundedBytes(maxBytes: Int): ByteArray {
+    require(maxBytes > 0)
+    val out = ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
+    val chunk = ByteArray(minOf(maxBytes, 64 * 1024))
+    var total = 0
+    while (total < maxBytes) {
+        val n = read(chunk, 0, minOf(chunk.size, maxBytes - total))
+        if (n < 0) return out.toByteArray()
+        out.write(chunk, 0, n)
+        total += n
+    }
+    if (read() != -1) throw java.io.IOException("Image exceeds $maxBytes bytes")
+    return out.toByteArray()
+}

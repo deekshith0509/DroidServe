@@ -144,9 +144,15 @@ data class ServerOptions(
     val requestPoolSize: Int = 128,          // fixed core=max pool; AbortPolicy on saturation
     val requestQueueCapacity: Int = 512,     // requests queued when all workers busy
     // ── Socket timeouts (ms). NanoHTTPD only sets read timeout; we add write + connect. ──
-    val socketConnectTimeoutMs: Int = 5_000, // TCP connect timeout
-    val socketReadTimeoutMs: Int = 30_000,   // read idle timeout
-    val socketWriteTimeoutMs: Int = 45_000,  // write idle timeout — kills paused-player stalls
+    val socketConnectTimeoutMs: Int = 5_000,  // TCP connect timeout
+    val socketReadTimeoutMs: Int = 60_000,    // read idle timeout — raised from 30s; keep-alive clients
+                                              // that go quiet for a bit (Doze, power-save) need more room
+    val socketWriteTimeoutMs: Int = 300_000,  // write idle timeout — 5 min; 45s was too aggressive:
+                                              // ExoPlayer (maxBuffer=30s) throttles reads when its
+                                              // buffer is full, blocking the server write for up to
+                                              // ~15s per cycle; on slow Wi-Fi this stacked past 45s and
+                                              // killed the connection, forcing a range-request reconnect
+                                              // and causing visible buffering every ~30-60s
     // ── Request size limits (DoS protection) ──
     val maxRequestHeaderBytes: Int = 64 * 1024,   // 64 KB header cap
     val maxRequestBodyBytes: Long = 10 * 1024 * 1024L, // 10 MB body cap
@@ -397,8 +403,12 @@ class HttpServer(
         uploads.clear()
         // Interrupt any in-flight ZIP producers so they stop reading SAF and release the pipe.
         synchronized(zipThreads) { zipThreads.toList() }.forEach { it.interrupt() }
-        executor.shutdown()
-        try { executor.awaitTermination(3, TimeUnit.SECONDS) } catch (_: InterruptedException) {}
+        // shutdownNow (not shutdown) interrupts workers parked in long-poll waits
+        // (CastQueue/LinkStore/RemoteBus block up to 25s). Without the interrupt, stop() would
+        // block the main thread the full awaitTermination window on every stop with a client
+        // connected; the interrupt makes those workers return at once so this completes in ms.
+        executor.shutdownNow()
+        try { executor.awaitTermination(2, TimeUnit.SECONDS) } catch (_: InterruptedException) {}
         // Stop the long-poll watchdog thread.
         watchdogRunning = false
         watchdogThread.interrupt()
@@ -460,6 +470,13 @@ class HttpServer(
             }
 
         val earlyPath = session.uri.trimStart('/')
+
+        // Legacy native clients mutate via GET. Reject browser cross-site requests before any
+        // side effect, without changing the native-client or same-origin web API contract.
+        val mutatingLinkRequest = earlyPath in setOf("api/links/add", "api/links/remove", "api/links/clear", "api/links/refresh", "api/links/import")
+        val mutatingRemoteRequest = earlyPath in setOf("api/cast", "api/remote/set", "api/remote/cmd")
+        if ((mutatingLinkRequest || mutatingRemoteRequest) && !browserMutationAllowed(session))
+            return errJson(Response.Status.FORBIDDEN, "Cross-site write forbidden").also { it.setKeepAlive(false) }
 
         // Health probe — no auth, not counted as activity; lets TV scanner distinguish alive vs healthy
         if (earlyPath == "api/health")
@@ -558,20 +575,14 @@ class HttpServer(
             }
             ServerStateHolder.incrementRequests()
             val urlParam = session.parameters["url"]?.firstOrNull()?.trim()
+            var playlistBase: String? = null
             val body = if (!urlParam.isNullOrEmpty()) {
                 if (!isAllowedLink(urlParam)) return errJson(Response.Status.BAD_REQUEST, "Invalid URL")
                 try {
-                    (java.net.URL(urlParam).openConnection() as java.net.HttpURLConnection).run {
-                        connectTimeout = 8_000; readTimeout = 12_000
-                        setRequestProperty("User-Agent", "Mozilla/5.0 DroidServe")
-                        connect()
-                        val code = responseCode
-                        if (code !in 200..299) { disconnect(); return errJson(Response.Status.INTERNAL_ERROR, "URL returned HTTP $code") }
-                        val ct = contentType?.lowercase() ?: ""
-                        if (ct.contains("html")) { disconnect(); return errJson(Response.Status.BAD_REQUEST, "URL returned a web page, not a playlist") }
-                        try { inputStream.use { readCapped(it, options.importMaxBytes) } }
-                        finally { disconnect() }
-                    }
+                    val fetched = fetchPlaylist(urlParam)
+                    playlistBase = fetched.second
+                    fetched.first
+                } catch (e: PlaylistFetchException) { return errJson(e.status, e.message.orEmpty())
                 } catch (_: Exception) { return errJson(Response.Status.INTERNAL_ERROR, "Could not fetch playlist") }
             } else {
                 val declared = session.headers["content-length"]?.toLongOrNull() ?: 0L
@@ -580,7 +591,7 @@ class HttpServer(
                 // keep-alive socket that never sends EOF between requests.
                 readCapped(session.inputStream, declared.toInt().coerceAtLeast(0))
             }
-            val parsed = PlaylistImport.parse(body, options.importMaxEntries)
+            val parsed = playlistEntries(body, playlistBase)
             val kept   = parsed.filter { isAllowedLink(it.url) }
             // Group the imported channels so the TV shows them as one drill-in list, not a flood.
             val grp = if (!urlParam.isNullOrEmpty()) LinkIngest.groupNameFor(urlParam) else "Imported playlist"
@@ -739,18 +750,14 @@ class HttpServer(
                     val urlParam = params["url"]?.firstOrNull()?.trim()
                         ?: return errJson(Response.Status.BAD_REQUEST, "Missing url param")
                     if (!isAllowedLink(urlParam)) return errJson(Response.Status.BAD_REQUEST, "Invalid URL")
-                    val text = try {
-                        (java.net.URL(urlParam).openConnection() as java.net.HttpURLConnection).run {
-                            connectTimeout = 8_000; readTimeout = 12_000
-                            setRequestProperty("User-Agent", "Mozilla/5.0 DroidServe")
-                            try { inputStream.use { readCapped(it, options.importMaxBytes) } }
-                            finally { disconnect() }
-                        }
+                    val fetched = try {
+                        fetchPlaylist(urlParam)
+                    } catch (e: PlaylistFetchException) { return errJson(e.status, e.message.orEmpty())
                     } catch (_: Exception) { return errJson(Response.Status.INTERNAL_ERROR, "Could not fetch playlist") }
                     val grp = LinkIngest.groupNameFor(urlParam)
-                    LinkStore.removeGroup(grp)
-                    val kept = PlaylistImport.parse(text, options.importMaxEntries).filter { isAllowedLink(it.url) }
-                    val (v, list) = LinkStore.addBatch(kept.map { LinkStore.NewLink(it.url, it.title, it.logo, it.tvgId, it.userAgent, it.referrer, it.tvgUrl) }, grp)
+                    val kept = playlistEntries(fetched.first, fetched.second).filter { isAllowedLink(it.url) }
+                    if (kept.isEmpty()) return errJson(Response.Status.BAD_REQUEST, "Playlist contains no supported channels")
+                    val (v, list) = LinkStore.replaceGroup(kept.map { LinkStore.NewLink(it.url, it.title, it.logo, it.tvgId, it.userAgent, it.referrer, it.tvgUrl) }, grp)
                     return cookie(jsonResponse(ApiJson.links(v, list)))
                 }
                 "api/links/export.m3u" -> {
@@ -781,17 +788,13 @@ class HttpServer(
                     val urlParam = params["url"]?.firstOrNull()?.trim()
                         ?: return errJson(Response.Status.BAD_REQUEST, "Missing url param")
                     if (!isAllowedLink(urlParam)) return errJson(Response.Status.BAD_REQUEST, "Invalid URL")
-                    val text = try {
-                        (java.net.URL(urlParam).openConnection() as java.net.HttpURLConnection).run {
-                            connectTimeout = 8_000; readTimeout = 12_000
-                            setRequestProperty("User-Agent", "Mozilla/5.0 DroidServe")
-                            try { inputStream.use { readCapped(it, options.importMaxBytes) } }
-                            finally { disconnect() }
-                        }
+                    val fetched = try {
+                        fetchPlaylist(urlParam)
+                    } catch (e: PlaylistFetchException) { return errJson(e.status, e.message.orEmpty())
                     } catch (_: Exception) {
                         return errJson(Response.Status.INTERNAL_ERROR, "Could not fetch playlist")
                     }
-                    val entries = PlaylistImport.parse(text, options.importMaxEntries)
+                    val entries = playlistEntries(fetched.first, fetched.second)
                         .filter { isAllowedLink(it.url) }
                     val sample = entries.take(3).map { it.title }
                     return cookie(jsonResponse(ApiJson.importPreview(entries.size, sample)))
@@ -900,8 +903,8 @@ class HttpServer(
     // -----------------------------------------------------------------------
     // SAF listing — cached, single-batch ContentResolver query
     // -----------------------------------------------------------------------
-    private fun listFast(parentDocId: String): List<FileEntry> {
-        DirectoryCache.get(parentDocId)?.let { return it }  // Cache hit — zero IPC
+    private fun listFast(parentDocId: String, forMutation: Boolean = false): List<FileEntry> {
+        if (!forMutation) DirectoryCache.get(parentDocId)?.let { return it }  // Browse cache only
 
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(rootUri, parentDocId)
         val results = ArrayList<FileEntry>(32)
@@ -920,15 +923,16 @@ class HttpServer(
                 val sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
                 val modIdx  = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
 
-                if (idIdx < 0 || nameIdx < 0) return@let  // Malformed cursor
+                if (idIdx < 0 || nameIdx < 0 || (forMutation && mimeIdx < 0)) { querySucceeded = false; return@let }  // Malformed cursor
 
                 while (c.moveToNext()) {
                     val name = c.getString(nameIdx) ?: continue
-                    if (!options.showHidden && FileUtils.isHiddenOrSystem(name)) continue
+                    if (!forMutation && !options.showHidden && FileUtils.isHiddenOrSystem(name)) continue
                     // In-progress / orphaned upload scratch files are hidden (shown with hidden files).
-                    if (!options.showHidden && name.endsWith(UploadLogic.PART_SUFFIX)) continue
-                    if (hiddenMatchers.isNotEmpty() && hiddenMatchers.any { it.matches(name) }) continue
-                    val docId    = c.getString(idIdx) ?: continue
+                    if (!forMutation && !options.showHidden && name.endsWith(UploadLogic.PART_SUFFIX)) continue
+                    if (!forMutation && hiddenMatchers.isNotEmpty() && hiddenMatchers.any { it.matches(name) }) continue
+                    val docId    = c.getString(idIdx) ?: if (forMutation) throw IOException("Missing document ID") else continue
+                    if (forMutation && c.isNull(mimeIdx)) throw IOException("Missing document type")
                     // Guard mimeIdx like the other optional columns — getString(-1) would throw
                     // and abort the whole listing if a provider omits the MIME column.
                     val mime     = (if (mimeIdx >= 0) c.getString(mimeIdx) else null) ?: "application/octet-stream"
@@ -940,6 +944,7 @@ class HttpServer(
                 }
             }
         } catch (e: Exception) {
+            querySucceeded = false
             Log.e(TAG, "listFast($parentDocId): ${e.message}")
         } finally {
             cursor?.close()
@@ -950,11 +955,14 @@ class HttpServer(
         // as an empty folder — caching it is what made the server return 404 for everything
         // while still "running", forcing a manual restart. Return empty WITHOUT caching so the
         // very next request retries the provider and self-heals.
-        if (!querySucceeded) return emptyList()
+        if (!querySucceeded) {
+            if (forMutation) throw IOException("Cannot inspect target directory")
+            return emptyList()
+        }
 
         // Dirs first, then alpha — in-place sort avoids extra allocation
         results.sortWith(compareBy({ if (it.isDirectory) 0 else 1 }, { it.name.lowercase() }))
-        DirectoryCache.put(parentDocId, results)
+        if (!forMutation) DirectoryCache.put(parentDocId, results)
         return results
     }
 
@@ -1142,6 +1150,41 @@ class HttpServer(
     // relay from being turned into a store for arbitrary junk, without trying to validate reach.
     private fun isAllowedLink(url: String): Boolean = isSupportedLink(url)
 
+    private class PlaylistFetchException(val status: Response.Status, message: String) : IOException(message)
+
+    private fun fetchPlaylist(url: String): Pair<String, String> {
+        val connection = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+        connection.connectTimeout = 8_000
+        connection.readTimeout = 12_000
+        connection.setRequestProperty("User-Agent", "Mozilla/5.0 DroidServe")
+        try {
+            if (connection.responseCode !in 200..299)
+                throw PlaylistFetchException(Response.Status.INTERNAL_ERROR, "URL returned HTTP ${connection.responseCode}")
+            if (connection.contentType?.contains("html", ignoreCase = true) == true)
+                throw PlaylistFetchException(Response.Status.BAD_REQUEST, "URL returned a web page, not a playlist")
+            if (connection.contentLengthLong > options.importMaxBytes)
+                throw PlaylistFetchException(Response.Status.PAYLOAD_TOO_LARGE, "Playlist too large")
+            val text = connection.inputStream.use { input ->
+                val body = readCapped(input, options.importMaxBytes)
+                if (input.read() != -1)
+                    throw PlaylistFetchException(Response.Status.PAYLOAD_TOO_LARGE, "Playlist too large")
+                body
+            }
+            if (text.trimStart().removePrefix("\uFEFF").trimStart().startsWith('<'))
+                throw PlaylistFetchException(Response.Status.BAD_REQUEST, "URL returned a web page, not a playlist")
+            return text to connection.url.toString()
+        } finally { connection.disconnect() }
+    }
+
+    private fun playlistEntries(text: String, base: String?): List<PlaylistImport.Entry> {
+        fun absolute(raw: String): String = if (base == null) raw else
+            try { java.net.URL(java.net.URL(base), raw).toString() } catch (_: Exception) { raw }
+        return PlaylistImport.parse(text, options.importMaxEntries).map {
+            it.copy(url = absolute(it.url), logo = it.logo?.let(::absolute),
+                referrer = it.referrer?.let(::absolute), tvgUrl = it.tvgUrl?.let(::absolute))
+        }
+    }
+
     // Allowed thumbnail widths — bounds the number of cached variants per file.
     private fun clampThumbW(raw: String?): Int = when (raw?.toIntOrNull()) {
         160 -> 160; 480 -> 480; else -> 320
@@ -1306,11 +1349,24 @@ class HttpServer(
     private fun fileResponse(entry: FileEntry, session: IHTTPSession, forceDownload: Boolean): Response {
         val mime = FileUtils.getMimeType(entry.name)
         val disp = disposition(entry.name, mime, forceDownload)
+        fun protect(response: Response): Response = response.also {
+            // Shared HTML/SVG is untrusted content, not the server UI. Keep its scripts from
+            // executing with the server origin and stealing tokens or changing shared files.
+            if (mime == "text/html" || mime == "image/svg+xml")
+                it.addHeader("Content-Security-Policy", "sandbox")
+            it.addHeader("Referrer-Policy", "no-referrer")
+        }
 
         // Browser caching: a stable validator (mtime+size) lets a re-fetch of the same bytes
         // (lightbox re-open, revisiting a folder) short-circuit to 304 instead of re-downloading.
         val etag = "\"${entry.lastModified.toString(16)}-${entry.size.toString(16)}\""
-        if (session.headers["if-none-match"] == etag) return notModified(etag, entry.lastModified)
+        if (session.headers["if-none-match"] == etag) return protect(notModified(etag, entry.lastModified))
+        val ifRange = session.headers["if-range"]
+        val rangeCurrent = ifRange == null || ifRange == etag || runCatching {
+            val date = synchronized(HTTP_DATE_FMT) { HTTP_DATE_FMT.parse(ifRange)?.time }
+            date != null && entry.lastModified / 1000 <= date / 1000
+        }.getOrDefault(false)
+        val range = session.headers["range"]?.takeIf { rangeCurrent && !it.contains(',') }
 
         // Open a FRESH descriptor per request. Each response below takes ownership of this pfd and
         // closes it when its body stream finishes. A descriptor must NOT be shared/cached across
@@ -1321,7 +1377,9 @@ class HttpServer(
         val pfd = try {
             context.contentResolver.openFileDescriptor(entry.uri, "r")
         } catch (_: Exception) { null }
-        val size = pfd?.statSize?.takeIf { it >= 0 } ?: entry.size
+        val descriptorSize = pfd?.statSize ?: -1L
+        val size = descriptorSize.takeIf { it >= 0 } ?: entry.size
+        val sizeKnown = descriptorSize >= 0 || entry.size > 0
 
         if (session.method == Method.HEAD) {
             try { pfd?.close() } catch (_: Exception) {}
@@ -1330,12 +1388,14 @@ class HttpServer(
             // before downloading (download managers, video players, curl -C) know the length and
             // that ranges are supported. Passing a non-null EMPTY stream makes NanoHTTPD emit the
             // declared size, and because the request method is HEAD it still writes no body.
-            return newFixedLengthResponse(Response.Status.OK, mime, ByteArrayInputStream(ByteArray(0)), size).also {
-                it.addHeader("Accept-Ranges", "bytes")
+            val response = if (sizeKnown) newFixedLengthResponse(Response.Status.OK, mime, ByteArrayInputStream(ByteArray(0)), size)
+                else newChunkedResponse(Response.Status.OK, mime, ByteArrayInputStream(ByteArray(0)))
+            return protect(response.also {
+                if (sizeKnown) it.addHeader("Accept-Ranges", "bytes")
                 it.addHeader("Content-Disposition", disp)
                 cacheValidators(it, etag, entry.lastModified)
                 cors(it)
-            }
+            })
         }
 
         if (pfd == null) {
@@ -1344,7 +1404,6 @@ class HttpServer(
             // so seeking still works when a provider gives us no descriptor.
             val stream = context.contentResolver.openInputStream(entry.uri)
                 ?: return errJson(Response.Status.INTERNAL_ERROR, "Cannot open file")
-            val range = session.headers["range"]?.takeUnless { it.contains(',') }
             val parsed = if (range != null && size > 0) parseByteRange(range, size) else null
             if (parsed != null) {
                 val (start, end) = parsed
@@ -1361,7 +1420,7 @@ class HttpServer(
                     try { stream.close() } catch (_: Exception) {}
                     return errJson(Response.Status.INTERNAL_ERROR, "Cannot seek file")
                 }
-                return newFixedLengthResponse(
+                return protect(newFixedLengthResponse(
                     Response.Status.PARTIAL_CONTENT, mime, CappedStream(stream, length), length
                 ).also {
                     it.addHeader("Content-Range", "bytes $start-$end/$size")
@@ -1369,21 +1428,26 @@ class HttpServer(
                     it.addHeader("Accept-Ranges", "bytes")
                     cacheValidators(it, etag, entry.lastModified)
                     cors(it)
-                }
+                })
             }
-            return newFixedLengthResponse(Response.Status.OK, mime, stream, size).also {
+            val response = if (sizeKnown) newFixedLengthResponse(Response.Status.OK, mime, stream, size)
+                else newChunkedResponse(Response.Status.OK, mime, stream)
+            return protect(response.also {
                 it.addHeader("Content-Disposition", disp)
-                it.addHeader("Accept-Ranges", "bytes")
+                if (sizeKnown) it.addHeader("Accept-Ranges", "bytes")
                 cacheValidators(it, etag, entry.lastModified)
                 cors(it)
-            }
+            })
         }
 
         // Single range only — ignore multi-range ("bytes=a-b,c-d") and serve the whole file (200)
-        val range = session.headers["range"]?.takeUnless { it.contains(',') }
-        val resp = if (range != null) rangedResponse(pfd, mime, size, range, disp)
+        val resp = if (!sizeKnown) newChunkedResponse(Response.Status.OK, mime,
+                        AutoCloseStream(FileInputStream(pfd.fileDescriptor), pfd)).also {
+                            it.addHeader("Content-Disposition", disp); cors(it)
+                        }
+                   else if (range != null) rangedResponse(pfd, mime, size, range, disp)
                    else               fullResponse(pfd, mime, size, disp)
-        return cacheValidators(resp, etag, entry.lastModified)
+        return protect(cacheValidators(resp, etag, entry.lastModified))
     }
 
     // openFileDescriptor + FileInputStream hits the OS page cache directly,
@@ -1420,10 +1484,13 @@ class HttpServer(
             try { pfd.close() } catch (_: Exception) {}
             return errJson(Response.Status.INTERNAL_ERROR, "Cannot seek file")
         }
+        // 512KB buffer batches SAF/FUSE reads: each NanoHTTPD 16KB write drains in-memory cache
+        // instead of issuing a separate syscall, reducing per-read overhead at 100 Mbps.
+        val buffered = java.io.BufferedInputStream(fis, 524_288)
 
         return newFixedLengthResponse(
             Response.Status.PARTIAL_CONTENT, mime,
-            LimitedStream(fis, length, pfd), length
+            LimitedStream(buffered, length, pfd), length
         ).also {
             it.addHeader("Content-Range", "bytes $start-$end/$size")
             it.addHeader("Accept-Ranges", "bytes")
@@ -1585,13 +1652,19 @@ class HttpServer(
     // cross-origin page, so they are intrinsically CSRF-safe. Cookie-auth and open-mode writes are
     // ambient, so they must prove same-origin (Origin/Referer == Host) AND echo the page's CSRF token.
     private fun csrfOk(session: IHTTPSession): Boolean {
-        val authHeader = session.headers["authorization"]
-        if (!authHeader.isNullOrBlank()) return true
+        if (!browserMutationAllowed(session)) return false
+        if (hasValidBasicAuth(session)) return true
         if (hasValidTokenParam(session)) return true
         val origin = session.headers["origin"] ?: session.headers["referer"]
         if (!UploadLogic.originHostMatches(origin, session.headers["host"])) return false
         val tok = session.headers["x-droidserve-csrf"] ?: return false
         return constantTimeEquals(tok.toByteArray(Charsets.UTF_8), csrfToken.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun browserMutationAllowed(session: IHTTPSession): Boolean {
+        if (session.headers["sec-fetch-site"]?.equals("cross-site", ignoreCase = true) == true) return false
+        val origin = session.headers["origin"] ?: session.headers["referer"] ?: return true
+        return UploadLogic.originHostMatches(origin, session.headers["host"])
     }
 
     // ── Tier A: one-shot raw streaming PUT ────────────────────────────────────
@@ -1748,32 +1821,48 @@ class HttpServer(
         object Error : Finalize()
     }
 
-    // Atomic visibility flip: resolve the final name per policy, then rename the .part onto it.
-    private fun finalizePart(up: Upload): Finalize {
-        val existing = listFast(up.parentDocId).map { it.name }.toSet()
-        val target: String = when (up.overwrite) {
-            OverwritePolicy.SUFFIX    -> UploadLogic.resolveCollision(up.finalName, existing)
-            OverwritePolicy.REJECT    -> if (up.finalName in existing) return Finalize.Conflict else up.finalName
-            OverwritePolicy.OVERWRITE -> {
-                if (up.finalName in existing) {
-                    val victim = listFast(up.parentDocId).firstOrNull { it.name == up.finalName }
-                    if (victim != null) deleteDoc(victim.uri)
+    // Serialize name selection and publication across all upload transports.
+    private val storageMutationLock = Any()
+
+    private fun finalizePart(up: Upload): Finalize = synchronized(storageMutationLock) {
+        var backup: Uri? = null
+        var published = false
+        try {
+            val entries = listFast(up.parentDocId, forMutation = true)
+            val existing = entries.map { it.name }.toSet()
+            val victim = entries.firstOrNull { it.name == up.finalName }
+            val target = when (up.overwrite) {
+                OverwritePolicy.SUFFIX -> UploadLogic.resolveCollision(up.finalName, existing)
+                OverwritePolicy.REJECT -> if (victim != null) return@synchronized Finalize.Conflict else up.finalName
+                OverwritePolicy.OVERWRITE -> {
+                    // Uploading a file must never recursively remove a directory.
+                    if (victim?.isDirectory == true) return@synchronized Finalize.Conflict
+                    if (victim != null) {
+                        // Preserve the old bytes until the new document is successfully published.
+                        backup = DocumentsContract.renameDocument(context.contentResolver, victim.uri,
+                            newUploadId() + UploadLogic.PART_SUFFIX)
+                            ?: return@synchronized Finalize.Error
+                    }
+                    up.finalName
                 }
-                up.finalName
             }
-        }
-        return try {
             val renamed = DocumentsContract.renameDocument(context.contentResolver, up.partUri, target)
-            DirectoryCache.invalidate(up.parentDocId)
-            if (renamed != null) Finalize.Done(target)
-            else {
-                // Some providers return null yet still rename; re-list to confirm before failing.
-                if (listFast(up.parentDocId).any { it.name == target }) Finalize.Done(target) else Finalize.Error
+            published = renamed != null || listFast(up.parentDocId, forMutation = true).any {
+                it.name == target && it.docId == DocumentsContract.getDocumentId(up.partUri)
             }
+            if (published) {
+                backup?.let { deleteDoc(it) }
+                Finalize.Done(target)
+            } else Finalize.Error
         } catch (e: Exception) {
             Log.e(TAG, "rename .part failed: ${e.message}")
-            DirectoryCache.invalidate(up.parentDocId)
             Finalize.Error
+        } finally {
+            if (!published) backup?.let {
+                try { DocumentsContract.renameDocument(context.contentResolver, it, up.finalName) }
+                catch (e: Exception) { Log.e(TAG, "restore original failed; preserved at $it", e) }
+            }
+            DirectoryCache.touchDirty(up.parentDocId)
         }
     }
 
@@ -1904,6 +1993,13 @@ class HttpServer(
         if (!authNeeded()) return true                       // No credentials → open
         if (hasValidCookie(session)) return true             // Prior successful login
         if (hasValidTokenParam(session)) return true         // ?tok= for external players (VLC/MX)
+        return hasValidBasicAuth(session)
+    }
+
+    private fun hasValidBasicAuth(session: IHTTPSession): Boolean {
+        // An arbitrary Authorization header is not proof of a non-ambient credential, especially
+        // on open servers or when a valid cookie authenticated an invalid Basic header.
+        if (!authNeeded()) return false
         val h = session.headers["authorization"] ?: return false
         if (!h.regionMatches(0, "Basic ", 0, 6, ignoreCase = true)) return false   // scheme is case-insensitive
         return try {
@@ -1973,10 +2069,14 @@ class HttpServer(
     }
 
     private fun cors(r: Response) {
-        // When auth is enabled, reflect the request's Origin instead of wildcard — wildcard +
-        // credentials allows any page on the LAN to read user files via a cross-origin request.
-        val origin = if (authNeeded()) currentSession.get()?.headers?.get("origin") ?: "*" else "*"
-        r.addHeader("Access-Control-Allow-Origin", origin)
+        // The web UI and its CSRF token must never be readable by an arbitrary remote site,
+        // including when the LAN server has no password. Native clients do not use CORS.
+        val session = currentSession.get()
+        val origin = session?.headers?.get("origin")
+        if (origin == null) r.addHeader("Access-Control-Allow-Origin", "*")
+        else if (UploadLogic.originHostMatches(origin, session.headers["host"]))
+            r.addHeader("Access-Control-Allow-Origin", origin)
+        r.addHeader("Vary", "Origin")
         r.addHeader("Access-Control-Allow-Methods",
             if (options.allowUploads) "GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE" else "GET, HEAD, OPTIONS")
         r.addHeader("Access-Control-Allow-Headers",
@@ -2017,29 +2117,26 @@ class HttpServer(
 
     /** Byte-limited stream for range responses. */
     private class LimitedStream(
-        private val fis: FileInputStream,
+        private val src: InputStream,
         private var remaining: Long,
         private val pfd: ParcelFileDescriptor
     ) : InputStream() {
-        // Buffer for bulk reads — avoids overhead of chaining a BufferedInputStream
-        private val buf = ByteArray(65_536)
-
         override fun read(): Int {
             if (remaining <= 0) return -1
-            val n = fis.read(buf, 0, 1)
-            if (n > 0) remaining--
-            return if (n > 0) buf[0].toInt() and 0xFF else -1
+            val b = src.read()
+            if (b >= 0) remaining--
+            return b
         }
 
         override fun read(b: ByteArray, off: Int, len: Int): Int {
             if (remaining <= 0) return -1
-            val n = fis.read(b, off, minOf(len.toLong(), remaining).toInt())
+            val n = src.read(b, off, minOf(len.toLong(), remaining).toInt())
             if (n > 0) remaining -= n
             return n
         }
 
         override fun close() {
-            try { fis.close() } catch (_: Exception) {}
+            try { src.close() } catch (_: Exception) {}
             try { pfd.close() } catch (_: Exception) {}
         }
     }
@@ -2141,6 +2238,8 @@ class ServerForegroundService : Service() {
     // finishes after a concurrent stop (which would otherwise leak an untracked running server).
     private val lock = Any()
     @Volatile private var stopped = false
+    // onStartCommand runs on the main thread. Ignore repeated starts while binding or running.
+    private var startRequested = false
     private var httpServer: HttpServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -2192,6 +2291,8 @@ class ServerForegroundService : Service() {
                 return START_STICKY
             }
             ACTION_START -> {
+                if (startRequested) return START_STICKY
+                startRequested = true
                 stopped = false
                 startForegroundCompat(buildNotif("Starting…", ""))
                 val uriStr = intent.getStringExtra(EXTRA_URI)
@@ -2217,6 +2318,8 @@ class ServerForegroundService : Service() {
                 launchServer(cfg)
             }
             null -> {
+                if (startRequested) return START_STICKY
+                startRequested = true
                 stopped = false
                 startForegroundCompat(buildNotif("Starting…", ""))
                 val cfg = loadConfig()
@@ -2432,7 +2535,7 @@ class ServerForegroundService : Service() {
         // until the app is reopened. An always-playing silent audio track keeps the process
         // in a "perceptible/playing" state the freezer will not suspend.
         if (keepAlive == null) {
-            keepAlive = SilentAudioKeepAlive().also { try { it.start() } catch (_: Exception) {} }
+            keepAlive = SilentAudioKeepAlive().also { try { it.start(this) } catch (_: Exception) {} }
         }
         startHeartbeat()
     }
@@ -2517,7 +2620,7 @@ class ServerForegroundService : Service() {
         )
         am.setAndAllowWhileIdle(
             AlarmManager.ELAPSED_REALTIME_WAKEUP,
-            SystemClock.elapsedRealtime() + 15 * 60 * 1000L,
+            SystemClock.elapsedRealtime() + 5 * 60 * 1000L,  // 5 min — 15 min left a too-long Doze window
             pi
         )
     }
@@ -2534,11 +2637,17 @@ class ServerForegroundService : Service() {
 
     private fun startForegroundCompat(n: Notification) {
         when {
-            // specialUse has no daily runtime cap (dataSync is limited to 6h/day on Android 14+)
+            // mediaPlayback marks the silent keep-alive AudioTrack as legitimate foreground media so
+            // aggressive OEM audio-hardening (Transsion XOS) won't mute it and freeze the process.
+            // specialUse has no daily runtime cap (dataSync is limited to 6h/day on Android 14+).
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
-                startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                startForeground(NOTIFICATION_ID, n,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
-                startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                startForeground(NOTIFICATION_ID, n,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             else -> startForeground(NOTIFICATION_ID, n)
         }
     }
@@ -2631,8 +2740,9 @@ class ServerForegroundService : Service() {
 // ============================================================================
 private class SilentAudioKeepAlive {
     @Volatile private var track: android.media.AudioTrack? = null
+    private var session: android.media.session.MediaSession? = null
 
-    fun start() {
+    @Synchronized fun start(context: Context) {
         if (track != null) return
         val sampleRate = 8_000
         val minBuf = android.media.AudioTrack.getMinBufferSize(
@@ -2665,6 +2775,20 @@ private class SilentAudioKeepAlive {
         t.play()
         track = t
 
+        // An active MediaSession in PLAYING state is what Transsion XOS AudioHardening keys on to
+        // exempt the audio from muting — USAGE_MEDIA alone is not enough on XOS. No MediaStyle /
+        // media-button receiver is attached, so no user-visible media notification is created.
+        try {
+            session = android.media.session.MediaSession(context, "DroidServe").apply {
+                setPlaybackState(
+                    android.media.session.PlaybackState.Builder()
+                        .setState(android.media.session.PlaybackState.STATE_PLAYING, 0L, 1f)
+                        .build()
+                )
+                isActive = true
+            }
+        } catch (_: Exception) {}
+
         Thread({
             val silence = ShortArray(minBuf / 2)   // all zeros = silence
             val cur = track
@@ -2680,5 +2804,8 @@ private class SilentAudioKeepAlive {
         track = null
         try { t?.stop() } catch (_: Exception) {}
         try { t?.release() } catch (_: Exception) {}
+        try { session?.isActive = false } catch (_: Exception) {}
+        try { session?.release() } catch (_: Exception) {}
+        session = null
     }
 }

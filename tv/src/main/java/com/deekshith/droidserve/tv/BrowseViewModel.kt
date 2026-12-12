@@ -9,6 +9,7 @@ import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -348,6 +349,9 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
     private var remoteJob: Job? = null   // phone-as-remote: poll the phone for channel commands
     private var reportJob: Job? = null   // single-flight now-playing POST (dropped on rapid channel flips)
     private var apkJob: Job? = null      // in-flight APK download (cancel on Back so the installer can't fire late)
+    private var connectJob: Job? = null
+    private val connectionRequests = NavigationRequests()
+    private val folderRequests = NavigationRequests()
     private var browseJob: Job? = null   // in-flight folder load (cancel on Back / new open so paths can't race)
 
     init {
@@ -393,11 +397,14 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun connect(server: DiscoveredServer) {
+        clearConnection()
+        val request = connectionRequests.begin()
         _screen.value = discoveryScreen(connecting = true)
-        viewModelScope.launch {
+        connectJob = viewModelScope.launch {
             try {
                 val probe = DroidServeClient(server.baseUrl)
                 val info = withContext(Dispatchers.IO) { probe.fetchInfo() }
+                if (!connectionRequests.isCurrent(request)) return@launch
                 val enriched = server.copy(device = info.device)
                 if (info.auth) {
                     promptOrUseSaved(enriched)
@@ -408,13 +415,17 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
                     startPollLoop()
                     openFolder(enriched, "")
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: AuthException) {
+                if (!connectionRequests.isCurrent(request)) return@launch
                 // A properly-secured server requires credentials even for /api/info, so the
                 // probe itself 401s. That is NOT an error — it means "log in". If we already
                 // remember a working password for this server, try it automatically; otherwise
                 // show the prompt (pre-filled with any saved value).
                 promptOrUseSaved(server)
             } catch (e: Exception) {
+                if (!connectionRequests.isCurrent(request)) return@launch
                 val msg = when (e) {
                     is java.net.SocketTimeoutException -> "Connection timed out — is the phone on the same Wi-Fi?"
                     is java.net.ConnectException -> "Connection refused — is DroidServe running on the phone?"
@@ -452,17 +463,23 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         server: DiscoveredServer, username: String, password: String,
         remember: Boolean, fromSaved: Boolean
     ) {
-        viewModelScope.launch {
+        connectJob?.cancel()
+        val request = connectionRequests.begin()
+        connectJob = viewModelScope.launch {
             try {
                 val c = DroidServeClient(server.baseUrl, username, password)
                 withContext(Dispatchers.IO) { c.listDir("") }
+                if (!connectionRequests.isCurrent(request)) return@launch
                 client = c
                 connectedBase = server.baseUrl
                 connectedCreds = username to password
                 if (remember) creds.save(server.host, server.port, username, password)
                 startPollLoop()
                 openFolder(server, "")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: AuthException) {
+                if (!connectionRequests.isCurrent(request)) return@launch
                 if (fromSaved) {
                     // The remembered password no longer works (server password changed). Drop it
                     // and ask the user for the new one, pre-filling the old username.
@@ -475,6 +492,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
                         savedUsername = username)
                 }
             } catch (e: Exception) {
+                if (!connectionRequests.isCurrent(request)) return@launch
                 _screen.value = UiScreen.Auth(server, error = e.message ?: "Failed",
                     savedUsername = username)
             }
@@ -483,11 +501,14 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Forget the saved password for a server (offered from the Auth screen). */
     fun forgetSaved(server: DiscoveredServer) {
+        connectJob?.cancel()
+        connectionRequests.invalidate()
         creds.forget(server.host, server.port)
         _screen.value = UiScreen.Auth(server)
     }
 
     fun openFolder(server: DiscoveredServer, path: String) {
+        val request = folderRequests.begin()
         _screen.value = UiScreen.Browse(server, path, emptyList(), 0, 0, 0, 0, loading = true)
         browseJob?.cancel()
         browseJob = viewModelScope.launch {
@@ -502,13 +523,18 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     c.listDir(path)
                 }
+                if (!folderRequests.isCurrent(request)) return@launch
                 rawEntries = listing.entries
                 currentPath = path
                 _screen.value = render(server, path, "", SortMode.DEFAULT)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: AuthException) {
+                if (!folderRequests.isCurrent(request)) return@launch
                 // Credentials went stale (server restarted with a new token) — re-prompt.
                 _screen.value = UiScreen.Auth(server, error = "Session expired, sign in again")
             } catch (e: Exception) {
+                if (!folderRequests.isCurrent(request)) return@launch
                 _screen.value = UiScreen.Browse(server, path, emptyList(), 0, 0, 0, 0,
                     error = e.message ?: "Failed to load")
             }
@@ -564,6 +590,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
     // ── Music library ─────────────────────────────────────────────────────
     fun openMusic() {
         val server = (_screen.value as? UiScreen.Browse)?.server ?: return
+        val request = connectionRequests.current()
         musicContext = null
         _screen.value = UiScreen.MusicLibrary(server, musicAlbums, loading = musicAlbums.isEmpty())
         viewModelScope.launch {
@@ -575,9 +602,11 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     c.fetchMusic()
                 }
+                if (!connectionRequests.isCurrent(request)) return@launch
                 musicAlbums = albums
                 (_screen.value as? UiScreen.MusicLibrary)?.let { _screen.value = it.copy(albums = albums, loading = false) }
             } catch (e: Exception) {
+                if (!connectionRequests.isCurrent(request)) return@launch
                 (_screen.value as? UiScreen.MusicLibrary)?.let { _screen.value = it.copy(loading = false, error = e.message ?: "Failed to load music") }
             }
         }
@@ -599,15 +628,18 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
 
     // ── Streaming links ────────────────────────────────────────────────────
     fun openLinks() {
+        val request = connectionRequests.current()
         val server = (_screen.value as? UiScreen.Browse)?.server ?: return
         _screen.value = UiScreen.Links(server, streamLinks, loading = streamLinks.isEmpty() && linkVersion < 0)
         // Refresh now so an opened tab is never stale, even if the background poll just missed one.
         viewModelScope.launch {
             try {
                 val (v, list) = withContext(Dispatchers.IO) { linksClient().fetchLinks() }
+                if (!connectionRequests.isCurrent(request)) return@launch
                 linkVersion = v; streamLinks = list
                 (_screen.value as? UiScreen.Links)?.let { _screen.value = it.copy(links = list, loading = false) }
             } catch (e: Exception) {
+                if (!connectionRequests.isCurrent(request)) return@launch
                 (_screen.value as? UiScreen.Links)?.let { _screen.value = it.copy(loading = false, error = e.message ?: "Failed to load") }
             }
         }
@@ -680,6 +712,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun startRemoteLoop() {
+        val request = connectionRequests.current()
         remoteJob?.cancel()
         val base = connectedBase ?: return   // only when connected to a phone
         val (u, p) = connectedCreds ?: ("" to null)
@@ -689,6 +722,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
             while (isActive) {
                 val res = try { withContext(Dispatchers.IO) { c.pollRemote(since) } }
                 catch (e: Exception) { kotlinx.coroutines.delay(3000); null }
+                if (!connectionRequests.isCurrent(request)) return@launch
                 if (res != null) {
                     since = res.first
                     if (_screen.value is UiScreen.ChannelPlayer) when (val cmd = res.second) {
@@ -867,6 +901,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Open the now/next TV guide for the current player's channels. */
     fun openEpgGuide() {
+        val request = connectionRequests.current()
         val p = _screen.value as? UiScreen.ChannelPlayer ?: return
         guidePlayer = p
         _screen.value = UiScreen.EpgGuide(p.channels, emptyList(), loading = true, title = p.title, currentIndex = p.index)
@@ -882,6 +917,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }.awaitAll()
             }
+            if (!connectionRequests.isCurrent(request)) return@launch
             (_screen.value as? UiScreen.EpgGuide)?.let { _screen.value = it.copy(rows = rows, loading = false) }
         }
     }
@@ -895,6 +931,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun loadEpg(ch: StreamLink) {
+        val request = connectionRequests.current()
         epgJob?.cancel()
         val guide = ch.tvgUrl; val id = ch.tvgId
         if (guide.isNullOrBlank() || id.isNullOrBlank()) return
@@ -905,6 +942,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
             // parsed once and cached, so each re-query is cheap (no refetch).
             while (isActive) {
                 val nn = runCatching { Epg.nowNextFor(guide, id, wanted) }.getOrNull()
+                if (!connectionRequests.isCurrent(request)) return@launch
                 val s = _screen.value as? UiScreen.ChannelPlayer ?: break
                 if (s.current.id != ch.id) break
                 if (s.epg != nn) _screen.value = s.copy(epg = nn)
@@ -936,6 +974,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
     // Keep the links list fresh in the background so opening the tab is instant and updates arrive
     // live. Runs whenever connected (alongside the cast poll); self-heals on transient failures.
     private fun startLinksPoll() {
+        val request = connectionRequests.current()
         linksJob?.cancel()
         val base = connectedBase ?: return
         val (user, pass) = connectedCreds ?: ("" to null)
@@ -943,11 +982,13 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
             val c = DroidServeClient(base, user, pass)
             try {
                 val (v, list) = withContext(Dispatchers.IO) { c.fetchLinks() }
+                if (!connectionRequests.isCurrent(request)) return@launch
                 linkVersion = v; streamLinks = list; pushLinks()
             } catch (_: Exception) {}
             while (isActive) {
                 try {
                     val res = withContext(Dispatchers.IO) { c.pollLinks(linkVersion) }
+                    if (!connectionRequests.isCurrent(request)) return@launch
                     if (res != null) { linkVersion = res.first; streamLinks = res.second; pushLinks() }
                 } catch (e: Exception) {
                     kotlinx.coroutines.delay(3000)
@@ -1093,6 +1134,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
 
     // ── Real-time cast: long-poll the phone; when it casts, open in the native player ──
     private fun startPollLoop() {
+        val request = connectionRequests.current()
         startLinksPoll()
         pollJob?.cancel()
         val base = connectedBase ?: return
@@ -1102,6 +1144,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
             while (isActive) {
                 try {
                     val cmd = withContext(Dispatchers.IO) { poller.pollCast() }
+                    if (!connectionRequests.isCurrent(request)) return@launch
                     if (cmd != null) {
                         val req = OpenRequest(cmd.url, cmd.mime, cmd.subUrl)
                         _open.tryEmit(req)
@@ -1253,6 +1296,10 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
                 return true
             }
             is UiScreen.Discovery -> {
+                if (cur.connecting) {
+                    _screen.value = backToDiscovery()
+                    return true
+                }
                 // "All" / an open filter are in-place views, not pushed screens — Back undoes them,
                 // and only the clean home view falls through to exit the app.
                 if (cur.showAll || cur.filter.isNotEmpty()) {
@@ -1267,12 +1314,38 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
 
     // Returning to the picker must show the servers we already know about, not an empty list
     // (mDNS won't necessarily re-announce immediately, and we don't auto-rescan on every back).
-    private fun backToDiscovery(): UiScreen {
+    private fun clearConnection() {
+        connectionRequests.invalidate()
+        folderRequests.invalidate()
+        connectJob?.cancel()
+        browseJob?.cancel()
+        pollJob?.cancel()
+        linksJob?.cancel()
+        remoteJob?.cancel()
+        reportJob?.cancel()
+        epgJob?.cancel()
+        zapJob?.cancel()
+        playerReturn = null
+        guidePlayer = null
+        client = null
+        connectedBase = null
+        connectedCreds = null
+        rawEntries = emptyList()
+        currentPath = ""
         folderFocus.clear()
+        streamLinks = emptyList()
+        linkVersion = -1
+        musicAlbums = emptyList()
+        musicContext = null
+    }
+
+    private fun backToDiscovery(): UiScreen {
+        clearConnection()
         return discoveryScreen()
     }
 
     override fun onCleared() {
+        clearConnection()
         pollJob?.cancel()
         linksJob?.cancel()
         epgJob?.cancel()
@@ -1286,4 +1359,13 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         exoPlayer.release()
         super.onCleared()
     }
+}
+
+/** Reject completions from requests superseded by another navigation or a disconnect. */
+internal class NavigationRequests {
+    private var generation = 0L
+    fun current(): Long = generation
+    fun begin(): Long = ++generation
+    fun invalidate() { ++generation }
+    fun isCurrent(request: Long): Boolean = request == generation
 }

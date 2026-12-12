@@ -35,3 +35,11 @@ keystore.properties
 .DS_Store
 
 # Local-only
+*.xapk
+anime-page.png
+root-with-play-overlay.png
+tv-repro.png
+docs/superpowers/
+graphify-out/
+hyderabad-telugu-india.m3u
+hyderabad-telugu-india.cleaned.m3u

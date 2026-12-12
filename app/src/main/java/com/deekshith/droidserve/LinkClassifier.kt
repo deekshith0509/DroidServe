@@ -23,17 +23,17 @@ object LinkClassifier {
 
     /** Sniff: does [body] look like any M3U playlist? Used when the Content-Type is unhelpful. */
     fun looksLikeM3u(body: String): Boolean =
-        body.trimStart().let { it.startsWith("#EXTM3U", ignoreCase = true) || it.startsWith("#EXTINF", ignoreCase = true) }
+        body.trimStart().removePrefix("\uFEFF").trimStart().let { it.startsWith("#EXTM3U", ignoreCase = true) || it.startsWith("#EXTINF", ignoreCase = true) }
 
     fun classify(body: String): Kind {
         var entries = 0
         for (raw in body.lineSequence()) {
-            val line = raw.trim()
+            val line = raw.trim().removePrefix("\uFEFF")
             if (line.isEmpty()) continue
             when {
                 line.startsWith("#EXT-X-", ignoreCase = true) -> return Kind.HLS_STREAM
                 line.startsWith("#") -> {}            // #EXTM3U / #EXTINF / other directives
-                else -> if (line.contains("://")) entries++  // only absolute URLs count — bare HLS segment paths don't
+                else -> entries++  // Relative channel URLs are valid too; HLS is identified by its tags.
             }
         }
         return if (entries >= 2) Kind.COLLECTION else Kind.SINGLE

@@ -13,6 +13,9 @@ import org.robolectric.annotation.Config
 import java.net.HttpURLConnection
 import java.net.URL
 
+// Dummy auth value for the test fixtures below — not a real credential.
+private const val TEST_PW = "secret"
+
 /**
  * Integration regression net for HttpServer's routing layer.
  *
@@ -135,7 +138,7 @@ class HttpServerRouteTest {
         val auth = startAuthServer()
         try {
             val c = open("/api/links", port = auth.listeningPort,
-                headers = mapOf("Authorization" to basicHeader("anyuser", "secret")))
+                headers = mapOf("Authorization" to basicHeader("anyuser", TEST_PW)))
             assertEquals(200, c.responseCode)
             val cookie = c.getHeaderField("Set-Cookie") ?: ""
             assertTrue("Set-Cookie must contain ds_session", cookie.contains("ds_session="))
@@ -158,7 +161,7 @@ class HttpServerRouteTest {
         try {
             val p = auth.listeningPort
             val first = open("/api/links", port = p,
-                headers = mapOf("Authorization" to basicHeader("anyuser", "secret")))
+                headers = mapOf("Authorization" to basicHeader("anyuser", TEST_PW)))
             assertEquals(200, first.responseCode)
             val setCookie = first.getHeaderField("Set-Cookie") ?: ""
             val cookie = setCookie.substringBefore(";")   // "ds_session=<token>"
@@ -175,7 +178,7 @@ class HttpServerRouteTest {
         try {
             val p = auth.listeningPort
             val first = open("/api/links", port = p,
-                headers = mapOf("Authorization" to basicHeader("anyuser", "secret")))
+                headers = mapOf("Authorization" to basicHeader("anyuser", TEST_PW)))
             assertEquals(200, first.responseCode)
             val setCookie = first.getHeaderField("Set-Cookie") ?: ""
             val token = setCookie.substringAfter("ds_session=").substringBefore(";")
@@ -228,6 +231,156 @@ class HttpServerRouteTest {
         c.disconnect()
     }
 
+    @Test fun crossOriginCannotReadOpenServerApi() {
+        val reply = rawRequest("GET", "/api/links", mapOf("Origin" to "https://evil.example"))
+        assertEquals(200, reply.first)
+        assertFalse(reply.second.contains("Access-Control-Allow-Origin: https://evil.example", true))
+        assertFalse(reply.second.contains("Access-Control-Allow-Origin: *", true))
+    }
+
+    @Test fun crossSiteClearCannotDeleteSavedLinks() {
+        LinkStore.add("rtsp://test/keep")
+        val reply = rawRequest("GET", "/api/links/clear", mapOf("Referer" to "https://evil.example/page"))
+        assertEquals(403, reply.first)
+        assertEquals("rtsp://test/keep", LinkStore.snapshot().second.single().url)
+    }
+
+    @Test fun crossSiteWithoutRefererCannotDeleteSavedLinks() {
+        LinkStore.add("rtsp://test/keep")
+        val reply = rawRequest("GET", "/api/links/clear", mapOf("Sec-Fetch-Site" to "cross-site"))
+        assertEquals(403, reply.first)
+        assertEquals(1, LinkStore.snapshot().second.size)
+    }
+
+    @Test fun arbitraryAuthorizationDoesNotBypassUploadCsrfOnOpenServer() {
+        val writable = startServerWithOptions(ServerOptions(allowUploads = true))
+        try {
+            val reply = rawRequest("POST", "/api/upload", mapOf(
+                "Origin" to "https://evil.example",
+                "Authorization" to "Bearer anything",
+                "Content-Length" to "0"
+            ), writable.listeningPort)
+            assertEquals(403, reply.first)
+        } finally { writable.stop() }
+    }
+
+    @Test fun invalidAuthorizationDoesNotBypassCsrfWithValidCookie() {
+        val writable = startServerWithOptions(ServerOptions(password = TEST_PW, allowUploads = true))
+        try {
+            val first = open("/api/links", writable.listeningPort,
+                headers = mapOf("Authorization" to basicHeader("user", TEST_PW)))
+            assertEquals(200, first.responseCode)
+            val cookie = first.getHeaderField("Set-Cookie").substringBefore(';')
+            first.disconnect()
+            val reply = rawRequest("POST", "/api/upload", mapOf(
+                "Cookie" to cookie, "Authorization" to "Basic invalid", "Content-Length" to "0"
+            ), writable.listeningPort)
+            assertEquals(403, reply.first)
+        } finally { writable.stop() }
+    }
+
+    @Test fun validBasicCredentialsStillAllowNativeWrites() {
+        val writable = startServerWithOptions(ServerOptions(password = TEST_PW, allowUploads = true))
+        try {
+            val reply = rawRequest("POST", "/api/upload", mapOf(
+                "Authorization" to basicHeader("user", TEST_PW), "Content-Length" to "0"
+            ), writable.listeningPort)
+            assertEquals("Missing upload metadata, not CSRF rejection", 400, reply.first)
+        } finally { writable.stop() }
+    }
+
+    @Test fun cachedBasicCredentialsDoNotAuthorizeCrossSiteBrowserWrites() {
+        val writable = startServerWithOptions(ServerOptions(password = TEST_PW, allowUploads = true))
+        try {
+            val reply = rawRequest("POST", "/api/upload", mapOf(
+                "Origin" to "https://evil.example", "Authorization" to basicHeader("user", TEST_PW),
+                "Content-Length" to "0"
+            ), writable.listeningPort)
+            assertEquals(403, reply.first)
+        } finally { writable.stop() }
+    }
+
+    @Test fun failedRefreshPreservesSavedGroupAndVersion() {
+        val upstream = playlistServer("<html>temporary provider error</html>", "text/html")
+        try {
+            val url = "http://127.0.0.1:${upstream.listeningPort}/channels.m3u"
+            val group = LinkIngest.groupNameFor(url)
+            LinkStore.addBatch(listOf(LinkStore.NewLink("rtsp://test/original", "Original")), group)
+            val before = LinkStore.snapshot()
+            val c = open("/api/links/refresh?url=" + java.net.URLEncoder.encode(url, "UTF-8"))
+            assertEquals(400, c.responseCode)
+            c.disconnect()
+            assertEquals(before, LinkStore.snapshot())
+        } finally { upstream.stop() }
+    }
+
+    @Test fun mislabeledHtmlRefreshPreservesSavedGroupAndVersion() {
+        val upstream = playlistServer("<html>temporary provider error</html>", "text/plain")
+        try {
+            val url = "http://127.0.0.1:${upstream.listeningPort}/channels.m3u"
+            LinkStore.addBatch(listOf(LinkStore.NewLink("rtsp://test/original")), LinkIngest.groupNameFor(url))
+            val before = LinkStore.snapshot()
+            val c = open("/api/links/refresh?url=" + java.net.URLEncoder.encode(url, "UTF-8"))
+            assertEquals(400, c.responseCode)
+            c.disconnect()
+            assertEquals(before, LinkStore.snapshot())
+        } finally { upstream.stop() }
+    }
+
+    @Test fun oversizedRefreshPreservesSavedGroupAndVersion() {
+        val upstream = playlistServer("#EXTM3U\n#EXTINF:-1,Channel\nrtsp://test/new\n", "audio/x-mpegurl")
+        val tiny = startServerWithOptions(ServerOptions(importMaxBytes = 10))
+        try {
+            val url = "http://127.0.0.1:${upstream.listeningPort}/channels.m3u"
+            LinkStore.addBatch(listOf(LinkStore.NewLink("rtsp://test/original")), LinkIngest.groupNameFor(url))
+            val before = LinkStore.snapshot()
+            val c = open("/api/links/refresh?url=" + java.net.URLEncoder.encode(url, "UTF-8"), tiny.listeningPort)
+            assertEquals(413, c.responseCode)
+            c.disconnect()
+            assertEquals(before, LinkStore.snapshot())
+        } finally { tiny.stop(); upstream.stop() }
+    }
+
+    @Test fun redirectedImportResolvesRelativeChannelsAndMetadata() {
+        val upstream = object : fi.iki.elonen.NanoHTTPD(0) {
+            override fun serve(session: IHTTPSession): Response {
+                if (session.uri == "/start") return newFixedLengthResponse(Response.Status.REDIRECT, "text/plain", "").also {
+                    it.addHeader("Location", "/nested/channels.m3u")
+                }
+                return newFixedLengthResponse(Response.Status.OK, "audio/x-mpegurl",
+                    "#EXTM3U url-tvg=\"guide.xml\"\n#EXTINF:-1 tvg-logo=\"logo.png\",Channel\nstream.m3u8\n")
+            }
+        }.also { it.start() }
+        try {
+            val base = "http://127.0.0.1:${upstream.listeningPort}"
+            val c = post("/api/links/import?url=" + java.net.URLEncoder.encode("$base/start", "UTF-8"), "", "text/plain")
+            assertEquals(200, c.responseCode)
+            c.disconnect()
+            val link = LinkStore.snapshot().second.single()
+            assertEquals("$base/nested/stream.m3u8", link.url)
+            assertEquals("$base/nested/logo.png", link.logo)
+            assertEquals("$base/nested/guide.xml", link.tvgUrl)
+        } finally { upstream.stop() }
+    }
+
+    private fun playlistServer(body: String, type: String) = object : fi.iki.elonen.NanoHTTPD(0) {
+        override fun serve(session: IHTTPSession): Response = newFixedLengthResponse(Response.Status.OK, type, body)
+    }.also { it.start() }
+
+    private fun rawRequest(method: String, path: String, headers: Map<String, String>, port: Int = this.port): Pair<Int, String> =
+        java.net.Socket("127.0.0.1", port).use { socket ->
+            socket.soTimeout = 5_000
+            val request = buildString {
+                append("$method $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n")
+                headers.forEach { (name, value) -> append("$name: $value\r\n") }
+                append("\r\n")
+            }
+            socket.getOutputStream().write(request.toByteArray(Charsets.UTF_8))
+            socket.getOutputStream().flush()
+            val reply = socket.getInputStream().readBytes().toString(Charsets.UTF_8)
+            reply.substringBefore("\r\n").split(' ')[1].toInt() to reply
+        }
+
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     private fun open(
@@ -272,6 +425,6 @@ class HttpServerRouteTest {
     private fun startAuthServer(): HttpServer {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val uri = Uri.parse("content://com.android.externalstorage.documents/tree/testroot")
-        return HttpServer(ctx, uri, 0, ServerOptions(password = "secret")).also { it.start() }
+        return HttpServer(ctx, uri, 0, ServerOptions(password = TEST_PW)).also { it.start() }
     }
 }

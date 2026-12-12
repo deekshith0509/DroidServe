@@ -212,12 +212,13 @@ fun DroidServeApp() {
 
     val dirPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
-            context.contentResolver.takePersistableUriPermission(
-                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            )
-            selectedUri = uri
-            selectedPath = uri.path?.substringAfterLast(':')?.let { "/$it" } ?: uri.toString()
-            saveUri(context, uri)
+            if (persistFolderPermission(context, uri)) {
+                selectedUri = uri
+                selectedPath = uri.path?.substringAfterLast(':')?.let { "/$it" } ?: uri.toString()
+                saveUri(context, uri)
+            } else {
+                scope.launch { snackbar.showSnackbar("Folder access could not be retained. Please choose another folder") }
+            }
         }
     }
 
@@ -353,7 +354,7 @@ fun DroidServeApp() {
                 OptionSwitch("Allow uploads", "Let browsers upload files into the shared folder", allowUploads, !isRunning) {
                     allowUploads = it; savePrefs { putBoolean(ServerForegroundService.KEY_ALLOW_UPLOADS, it) }
                 }
-                OptionSwitch("Keep screen awake", "Hold CPU/Wi-Fi locks while serving", keepAwake, !isRunning) {
+                OptionSwitch("Keep awake in background", "Without this, streaming will stall when the screen turns off", keepAwake, !isRunning) {
                     keepAwake = it; savePrefs { putBoolean(ServerForegroundService.KEY_KEEP_AWAKE, it) }
                 }
                 OptionSwitch("Auto-start on launch", "Start automatically when the app opens", autoStart, !isRunning) {
@@ -789,6 +790,21 @@ private fun generateQrBitmap(content: String, size: Int): Bitmap? = try {
 } catch (_: Exception) { null }
 
 // ── Preference helpers ───────────────────────────────────────────────────────
+internal fun persistFolderPermission(context: Context, uri: Uri): Boolean {
+    try {
+        context.contentResolver.takePersistableUriPermission(
+            uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        )
+        return true
+    } catch (_: SecurityException) {
+        // Read-only providers may grant READ without WRITE. Serving them is still supported.
+        return try {
+            context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            true
+        } catch (_: SecurityException) { false }
+    }
+}
+
 private fun saveUri(context: Context, uri: Uri) =
     context.getSharedPreferences(ServerForegroundService.PREF_FILE, Context.MODE_PRIVATE)
         .edit().putString("selected_uri", uri.toString()).apply()

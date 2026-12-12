@@ -68,6 +68,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.compose.ui.viewinterop.AndroidView
+import com.deekshith.droidserve.tv.PlaybackRetryBudget
 import com.deekshith.droidserve.tv.StreamLink
 import com.deekshith.droidserve.tv.UiScreen
 import com.deekshith.droidserve.tv.ui.ContextAction
@@ -85,10 +86,10 @@ import com.deekshith.droidserve.tv.ui.iconForLink
 import kotlinx.coroutines.delay
 
 private const val DEFAULT_UA = "Mozilla/5.0 (Linux; Android TV) DroidServe/ExoPlayer"
-private const val MAX_RETRIES = 3
+private const val MAX_RETRIES = 5
 // A stream must play this long before a later drop re-earns a full retry budget; without it a
 // stream that flaps READY<->error resets the counter forever and the player reconnects endlessly.
-private const val STABLE_MS = 15_000L
+private const val STABLE_MS = 20_000L
 
 // ISO 639-2 -> ISO 639-1 for correct Locale.forLanguageTag() normalization.
 private val ISO639_2_TO_1 = mapOf(
@@ -140,7 +141,7 @@ fun ChannelPlayerScreen(
     var failed by remember { mutableStateOf(false) }
     var reconnectAttempt by remember { mutableIntStateOf(0) }
     var retryPositionMs by remember { mutableLongStateOf(0L) }
-    val lastReadyAt = remember { longArrayOf(0L) }
+    val retryBudget = remember { PlaybackRetryBudget(MAX_RETRIES, STABLE_MS) }
     val lastLoadedUrl = remember { arrayOf<String?>(null) }
     var tracks by remember { mutableStateOf<Tracks?>(null) }
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
@@ -162,7 +163,7 @@ fun ChannelPlayerScreen(
                 playerState = s
                 if (s == Player.STATE_READY) {
                     reconnectAttempt = 0; failed = false; retryPositionMs = 0L
-                    lastReadyAt[0] = android.os.SystemClock.elapsedRealtime()
+                    retryBudget.ready(android.os.SystemClock.elapsedRealtime())
                 }
                 if (s == Player.STATE_ENDED) latestOnNext.value()
             }
@@ -187,10 +188,8 @@ fun ChannelPlayerScreen(
                 // Save position for VOD retry; for live streams currentPosition is irrelevant.
                 val pos = exo.currentPosition
                 if (pos > 3_000L) retryPositionMs = pos
-                val stable = lastReadyAt[0] != 0L &&
-                    android.os.SystemClock.elapsedRealtime() - lastReadyAt[0] > STABLE_MS
-                val attempt = if (stable) 1 else reconnectAttempt + 1
-                if (attempt <= MAX_RETRIES) reconnectAttempt = attempt
+                val attempt = retryBudget.error(android.os.SystemClock.elapsedRealtime())
+                if (attempt != null) reconnectAttempt = attempt
                 else { failed = true; reconnectAttempt = 0 }
             }
             override fun onTracksChanged(t: Tracks) {
@@ -265,7 +264,7 @@ fun ChannelPlayerScreen(
             return@LaunchedEffect
         }
         failed = false; slept = false; userPaused = false; reconnectAttempt = 0
-        retryPositionMs = 0L; lastReadyAt[0] = 0L; lastLoadedUrl[0] = current.url
+        retryPositionMs = 0L; retryBudget.reset(); lastLoadedUrl[0] = current.url
         // RTMP is not supported by ExoPlayer — fail immediately so the user sees the external-player
         // option without burning through 3 retries and 30 seconds of spinner.
         if (current.url.startsWith("rtmp://", ignoreCase = true) ||
@@ -274,8 +273,9 @@ fun ChannelPlayerScreen(
         }
         val http = DefaultHttpDataSource.Factory()
             .setUserAgent(current.userAgent?.takeIf { it.isNotBlank() } ?: DEFAULT_UA)
-            .setConnectTimeoutMs(8_000)
-            .setReadTimeoutMs(15_000)
+            .setConnectTimeoutMs(12_000)   // raised from 8s — TCP connect during Doze/power-save needs more room
+            .setReadTimeoutMs(30_000)      // raised from 15s — brief Doze windows on the phone server
+                                           // can stall responses; 15s triggered false reconnect cycles
             .setAllowCrossProtocolRedirects(true)
         current.referrer?.takeIf { it.isNotBlank() }
             ?.let { http.setDefaultRequestProperties(mapOf("Referer" to it)) }
@@ -293,6 +293,18 @@ fun ChannelPlayerScreen(
         delay(minOf(1_200L shl (reconnectAttempt - 1), 30_000L))
         runCatching { exo.prepare(); exo.playWhenReady = true }
         if (retryPositionMs > 3_000L && !exo.isCurrentMediaItemDynamic) exo.seekTo(retryPositionMs)
+    }
+
+    // Auto-retry after 60 s in the failed state so the player self-heals when the phone wakes
+    // from Doze without requiring user interaction (network-change callbacks only fire when the
+    // TV's own connectivity changes, not when the remote phone server becomes reachable again).
+    // RTMP is excluded — it always fails immediately and would just spin forever.
+    LaunchedEffect(failed, current.id) {
+        val isRtmp = current.url.startsWith("rtmp://", ignoreCase = true) ||
+            current.url.startsWith("rtmps://", ignoreCase = true)
+        if (!failed || isRtmp) return@LaunchedEffect
+        delay(60_000L)
+        if (failed) retryCtr++
     }
 
     // Sleep timer: after the chosen delay, pause and show a resume prompt.
@@ -401,7 +413,7 @@ fun ChannelPlayerScreen(
             reconnectAttempt > 0 -> Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
                 CircularProgressIndicator(color = DsColor.Amber, modifier = Modifier.size(48.dp))
                 Spacer(Modifier.height(10.dp))
-                Text("Reconnecting… ($reconnectAttempt/$MAX_RETRIES)", style = DsType.Meta)
+                Text("Reconnecting… ($reconnectAttempt / $MAX_RETRIES)", style = DsType.Meta)
             }
             playerState == Player.STATE_BUFFERING ->
                 Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {

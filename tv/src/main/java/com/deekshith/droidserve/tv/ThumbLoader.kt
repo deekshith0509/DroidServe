@@ -34,7 +34,7 @@ object ThumbLoader {
                 }
                 try {
                     if (conn.responseCode !in 200..299) null
-                    else conn.inputStream.use { decodeBounded(it.readBytes()) }
+                    else conn.inputStream.use { decodeBounded(it.readBoundedBytes(MAX_IMAGE_BYTES)) }
                 } finally { conn.disconnect() }
             }.getOrNull()
         }
@@ -48,9 +48,9 @@ object ThumbLoader {
  * logo that once decoded to a 144 MB bitmap and blew the Canvas draw limit stays safe). IPTV
  * logos/backdrops are arbitrary remote images; bounds-decode first, then sample.
  *
- * shortcut: buffers the whole compressed image in RAM; fine for logos (≤ a few MB) — switch to a
- * streamed/bounded read if arbitrary large non-image URLs ever reach here.
+ * Compressed input is capped before decoding, since external playlist logos are untrusted URLs.
  */
+private const val MAX_IMAGE_BYTES = 8 * 1024 * 1024
 private const val TARGET_DIM = 1024
 
 private fun decodeBounded(bytes: ByteArray): Bitmap? {

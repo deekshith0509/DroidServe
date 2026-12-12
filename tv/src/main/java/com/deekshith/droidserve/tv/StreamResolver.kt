@@ -12,7 +12,7 @@ object StreamResolver {
     data class Resolved(val url: String, val title: String?, val playable: Boolean)
 
     sealed interface Outcome {
-        data class Single(val url: String, val title: String?, val playable: Boolean) : Outcome
+        data class Single(val url: String, val title: String?, val playable: Boolean, val referrer: String? = null) : Outcome
         data class Collection(val entries: List<StreamLink>) : Outcome
     }
 
@@ -25,22 +25,34 @@ object StreamResolver {
         return try {
             val conn = open(url)
             try {
+                val finalUrl = conn.url.toString()
                 val ctype = (conn.contentType ?: "").lowercase()
                 when {
                     ctype.contains("mpegurl") -> {
                         val body = readCapped(conn.inputStream, MAX_M3U)
-                        classifyM3u(url, body, maxEntries)
+                        classifyM3u(finalUrl, body, maxEntries)
                     }
                     ctype.startsWith("video/") || ctype.startsWith("audio/") || ctype.contains("dash+xml") ->
                         Outcome.Single(url, null, true)
-                    ctype.contains("html") || ctype.contains("xml") || ctype.isEmpty() -> {
-                        val body = readCapped(conn.inputStream, MAX_HTML)
-                        if (LinkClassifier.looksLikeM3u(body)) classifyM3u(url, body, maxEntries)
+                    ctype.contains("html") || ctype.contains("xml") || ctype.startsWith("text/plain") ||
+                        ctype.contains("octet-stream") || ctype.isEmpty() -> {
+                        val generic = ctype.startsWith("text/plain") || ctype.contains("octet-stream")
+                        val input = conn.inputStream.buffered()
+                        val body = if (generic) {
+                            input.mark(4096)
+                            val prefix = readCapped(input, 4096)
+                            if (!LinkClassifier.looksLikeM3u(prefix)) {
+                                return Outcome.Single(url, null, true)
+                            }
+                            input.reset()
+                            readCapped(input, MAX_M3U)
+                        } else readCapped(input, MAX_HTML)
+                        if (LinkClassifier.looksLikeM3u(body)) classifyM3u(finalUrl, body, maxEntries)
                         else {
-                            val media = extractMediaUrl(body, url)
+                            val media = extractMediaUrl(body, finalUrl)
                             if (media != null) {
-                                val ok = probePlayable(media, url)
-                                Outcome.Single(media, extractTitle(body), ok)
+                                val ok = probePlayable(media, finalUrl)
+                                Outcome.Single(media, extractTitle(body), ok, finalUrl)
                             } else Outcome.Single(url, extractTitle(body), false)
                         }
                     }
@@ -59,8 +71,9 @@ object StreamResolver {
         when (LinkClassifier.classify(body)) {
             LinkClassifier.Kind.COLLECTION -> {
                 val entries = TvPlaylist.parse(body, maxEntries)
+                    .map { it.copy(url = absolutize(it.url, url), logo = it.logo?.let { lg -> absolutize(lg, url) },
+                        tvgUrl = it.tvgUrl?.let { guide -> absolutize(guide, url) }) }
                     .filter { isSupportedLink(it.url) }
-                    .map { it.copy(url = absolutize(it.url, url), logo = it.logo?.let { lg -> absolutize(lg, url) }) }
                 if (entries.size >= 2) Outcome.Collection(entries) else Outcome.Single(url, null, true)
             }
             else -> Outcome.Single(url, null, true)
@@ -71,7 +84,7 @@ object StreamResolver {
         // Collect candidates in priority tiers; first non-empty tier wins.
         val candidates = linkedSetOf<String>()
         fun add(raw: String?) {
-            val t = raw?.trim().orEmpty()
+            val t = raw?.let { unescapeHtml(it) }?.trim().orEmpty()
             if (t.isEmpty()) return
             if (Regex("\\.(js|css)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(t)) return
             candidates.add(absolutize(t, baseUrl))
@@ -162,8 +175,7 @@ object StreamResolver {
         }
         // html entities
         t = t.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">")
-        // percent
-        t = try { java.net.URLDecoder.decode(t, "UTF-8") } catch (_: Exception) { t }
+        // URL percent escapes and literal + belong to the media URL, not form data.
         return t
     }
 
@@ -187,9 +199,11 @@ object StreamResolver {
         }
     } catch (_: Exception) { raw }
 
-    private fun open(url: String, hops: Int = 0): HttpURLConnection {
+    private fun open(url: String, hops: Int = 0, method: String = "GET", headers: Map<String, String> = emptyMap()): HttpURLConnection {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             instanceFollowRedirects = false
+            requestMethod = method
+            headers.forEach { (name, value) -> setRequestProperty(name, value) }
             connectTimeout = 6000
             readTimeout = 8000
             setRequestProperty("User-Agent", "Mozilla/5.0 (Android) DroidServe")
@@ -202,7 +216,7 @@ object StreamResolver {
                 if (it.startsWith("http")) it else try { URL(URL(url), it).toString() } catch (_: Exception) { null }
             }
             conn.disconnect()
-            if (!loc.isNullOrEmpty()) return open(loc, hops + 1)
+            if (!loc.isNullOrEmpty()) return open(loc, hops + 1, method, headers)
         }
         return conn
     }
@@ -223,10 +237,11 @@ object StreamResolver {
     private fun probePlayable(candidate: String, pageUrl: String): Boolean = try {
         val origin = try { java.net.URL(pageUrl).let { it.protocol + "://" + it.host } } catch (_: Exception) { "" }
         fun probe(method: String): Pair<Int, String> {
-            val conn = open(candidate)
-            conn.requestMethod = method
-            if (method == "GET") conn.setRequestProperty("Range", "bytes=0-1023")
-            if (origin.isNotEmpty()) conn.setRequestProperty("Referer", pageUrl)
+            val headers = buildMap {
+                if (method == "GET") put("Range", "bytes=0-1023")
+                if (origin.isNotEmpty()) put("Referer", pageUrl)
+            }
+            val conn = open(candidate, method = method, headers = headers)
             val code = conn.responseCode
             val ctype = (conn.contentType ?: "").lowercase()
             conn.disconnect()
@@ -243,26 +258,29 @@ object StreamResolver {
         return url.isNotEmpty() && Regex("^(https?|rtsps?|rtmps?|mms|ftp|magnet):", RegexOption.IGNORE_CASE).containsMatchIn(url)
     }
 
-    private val resolveCache = LinkedHashMap<String, Pair<Long, StreamLink>>()
+    private val resolveCache = LinkedHashMap<StreamLink, Pair<Long, StreamLink>>()
     private const val RESOLVE_TTL_MS = 2 * 60 * 1000L
 
     /** Just-in-time resolve a channel for playback (IO, short-TTL cached, headers preserved). */
-    suspend fun resolveForPlay(context: Context, link: StreamLink): StreamLink = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+    suspend fun resolveForPlay(context: Context, link: StreamLink): StreamLink =
+        resolveForPlay(link) { WebViewResolver.extract(context, it) }
+
+    internal suspend fun resolveForPlay(link: StreamLink, fallback: suspend (String) -> String?): StreamLink = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val now = System.currentTimeMillis()
         synchronized(resolveCache) {
-            resolveCache[link.url]?.let { (at, v) -> if (now - at < RESOLVE_TTL_MS) return@withContext v }
+            resolveCache[link]?.let { (at, v) -> if (now - at < RESOLVE_TTL_MS) return@withContext v }
         }
         val outcome = classify(link.url)
         var resolved = when (outcome) {
-            is Outcome.Single -> link.copy(url = outcome.url, playable = outcome.playable)
+            is Outcome.Single -> link.copy(url = outcome.url, playable = outcome.playable, referrer = link.referrer ?: outcome.referrer)
             is Outcome.Collection -> link
         }
         // WebView fallback for JS-computed streams.
         if (!resolved.playable && link.url.startsWith("http", true)) {
-            val wv = WebViewResolver.extract(context, link.url)
+            val wv = fallback(link.url)
             if (wv != null) resolved = link.copy(url = wv, playable = true)
         }
-        synchronized(resolveCache) { resolveCache[link.url] = now to resolved }
+        synchronized(resolveCache) { resolveCache[link] = now to resolved }
         resolved
     }
 }
