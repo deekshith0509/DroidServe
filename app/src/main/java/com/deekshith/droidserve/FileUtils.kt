@@ -569,8 +569,8 @@ fmFetch('/api/mkdir?path='+encodeURIComponent(CFG.dir)+'&name='+encodeURICompone
 </script>""")
     }
 
-    private val DATE_FMT = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US)
-    fun formatDate(ms: Long): String = if (ms <= 0L) "" else DATE_FMT.format(java.util.Date(ms))
+    private val DATE_FMT = ThreadLocal.withInitial { java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US) }
+    fun formatDate(ms: Long): String = if (ms <= 0L) "" else DATE_FMT.get()!!.format(java.util.Date(ms))
 
     // ----------------------------------------------------------------------
     // Subtitles — browsers only accept WebVTT for <track>. SubRip (.srt) is by far the most

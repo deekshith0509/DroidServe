@@ -37,8 +37,8 @@ fun iconForLink(u: String): ImageVector = when (linkKind(u)) {
     LinkKind.VIDEO -> DsIcons.Video
 }
 
-private val DATE_FMT = SimpleDateFormat("MMM d, yyyy", Locale.getDefault())
-fun formatDate(ms: Long): String = if (ms <= 0L) "" else DATE_FMT.format(Date(ms))
+private val DATE_FMT = ThreadLocal.withInitial { SimpleDateFormat("MMM d, yyyy", Locale.getDefault()) }
+fun formatDate(ms: Long): String = if (ms <= 0L) "" else DATE_FMT.get()!!.format(Date(ms))
 
 fun formatSize(bytes: Long): String = when {
     bytes < 1024 -> "$bytes B"

@@ -68,7 +68,7 @@ fun LinksScreen(
     val firstFocus = remember { FocusRequester() }
     val searchFocus = remember { FocusRequester() }
     var searchOpen by remember { mutableStateOf(false) }
-    var filter by remember(state.links) { mutableStateOf("") }
+    var filter by remember(state.server.baseUrl) { mutableStateOf("") }
     var menuOpen by remember { mutableStateOf(false) }
     var focusedGroup by remember { mutableStateOf<String?>(null) }
     var focusedLink by remember { mutableStateOf<StreamLink?>(null) }

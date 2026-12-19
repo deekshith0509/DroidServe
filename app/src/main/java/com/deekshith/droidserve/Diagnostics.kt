@@ -63,6 +63,6 @@ object Diagnostics {
         }
     }
 
-    private val TIME_FMT = SimpleDateFormat("HH:mm:ss", Locale.US)
-    fun clock(t: Long): String = TIME_FMT.format(Date(t))
+    private val TIME_FMT = ThreadLocal.withInitial { SimpleDateFormat("HH:mm:ss", Locale.US) }
+    fun clock(t: Long): String = TIME_FMT.get()!!.format(Date(t))
 }

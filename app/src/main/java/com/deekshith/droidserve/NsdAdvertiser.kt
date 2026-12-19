@@ -31,7 +31,11 @@ class NsdAdvertiser(context: Context) {
     fun register(title: String, port: Int) {
         val mgr = nsdManager ?: return
         // Service names must be <= 63 bytes and unique-ish; NSD auto-resolves conflicts.
-        val name = ("DroidServe " + title).take(60)
+        val name = when {
+            title.isBlank() -> "DroidServe"
+            title.trim().startsWith("DroidServe", ignoreCase = true) -> title.trim()
+            else -> "DroidServe ${title.trim()}"
+        }.take(60)
         val info = NsdServiceInfo().apply {
             serviceName = name
             serviceType = SERVICE_TYPE

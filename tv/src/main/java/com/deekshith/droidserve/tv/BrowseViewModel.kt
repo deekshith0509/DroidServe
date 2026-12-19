@@ -863,8 +863,9 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         cm.setPrimaryClip(android.content.ClipData.newPlainText("url", link.url))
     }
 
-    /** Open a streaming link in an external player (or chooser for non-http). */
-    fun openLinkExternally(link: StreamLink) = playExternally(link)
+    /** "Open in browser": offer the link to a browser via an untyped ACTION_VIEW chooser. Untyped
+     *  http(s) resolves to browsers (not video players) — the menu's "Play in VLC" covers players. */
+    fun openLinkInBrowser(link: StreamLink) = _open.tryEmit(OpenRequest(link.url, "", forceChooser = true))
 
     /** Hand the current channel to an external player for codecs ExoPlayer can't handle. */
     fun openCurrentExternally() {
