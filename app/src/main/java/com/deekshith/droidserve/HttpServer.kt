@@ -105,9 +105,11 @@ object DirectoryCache {
         val wl = lock.writeLock()
         wl.lock()
         try {
-            dirtyUntil[docId] = SystemClock.elapsedRealtime() + DIRTY_WINDOW_MS
-            // Also evict any stale entry so the next read re-queries SAF.
+            val now = SystemClock.elapsedRealtime()
+            dirtyUntil[docId] = now + DIRTY_WINDOW_MS
             cache.remove(docId)
+            // Prune expired entries to prevent unbounded growth on long-running servers.
+            if (dirtyUntil.size > 128) dirtyUntil.entries.removeAll { it.value <= now }
         } finally { wl.unlock() }
     }
 
@@ -507,9 +509,13 @@ class HttpServer(
             if (rel.any { it < ' ' } || rel.split('/').any { it == ".." })
                 return errJson(Response.Status.FORBIDDEN, "Forbidden")
             val entry = resolveFast(rel) ?: return errJson(Response.Status.NOT_FOUND, "Not found")
+            val delParentRel = rel.substringBeforeLast('/', "")
+            val delParentDocId = if (delParentRel.isEmpty()) rootDocId
+                else resolveFast(delParentRel)?.docId ?: rootDocId
             return try {
                 DocumentsContract.deleteDocument(context.contentResolver, entry.uri)
-                DirectoryCache.touchDirty(entry.docId)
+                DirectoryCache.touchDirty(delParentDocId)   // parent listing is stale, not the deleted child
+                if (entry.isDirectory) DirectoryCache.invalidate(entry.docId)
                 jsonResponse("""{"ok":true}""")
             } catch (e: Exception) {
                 Log.e(TAG, "delete failed: ${e.message}")
@@ -554,9 +560,12 @@ class HttpServer(
             val newName = UploadLogic.sanitizeFilename(session.parameters["name"]?.firstOrNull().orEmpty())
                 ?: return errJson(Response.Status.BAD_REQUEST, "Invalid name")
             val entry = resolveFast(rel) ?: return errJson(Response.Status.NOT_FOUND, "Not found")
+            val renParentRel = rel.substringBeforeLast('/', "")
+            val renParentDocId = if (renParentRel.isEmpty()) rootDocId
+                else resolveFast(renParentRel)?.docId ?: rootDocId
             return try {
                 val renamed = DocumentsContract.renameDocument(context.contentResolver, entry.uri, newName)
-                DirectoryCache.touchDirty(entry.docId)
+                DirectoryCache.touchDirty(renParentDocId)   // parent listing is stale, not the renamed entry
                 if (renamed != null) jsonResponse("""{"ok":true,"name":"${ApiJson.escape(newName)}"}""")
                 else errJson(Response.Status.INTERNAL_ERROR, "Provider does not support rename")
             } catch (e: Exception) {
