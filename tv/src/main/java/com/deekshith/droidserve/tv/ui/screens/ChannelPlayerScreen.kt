@@ -166,7 +166,18 @@ fun ChannelPlayerScreen(
                     reconnectAttempt = 0; failed = false; retryPositionMs = 0L
                     retryBudget.ready(android.os.SystemClock.elapsedRealtime())
                 }
-                if (s == Player.STATE_ENDED) latestOnNext.value()
+                if (s == Player.STATE_ENDED) {
+                    // Live streams never "end" cleanly: a STATE_ENDED on a dynamic window is an
+                    // upstream drop — trigger the standard reconnect path, don't flip channels.
+                    if (exo.isCurrentMediaItemDynamic) {
+                        val attempt = retryBudget.error(android.os.SystemClock.elapsedRealtime())
+                        if (attempt != null) reconnectAttempt = attempt else { failed = true; reconnectAttempt = 0 }
+                    } else {
+                        // VOD on a real playlist with a next item: advance. Otherwise stay put so a
+                        // single-channel "queue" or last-channel-ended doesn't restart in a loop.
+                        latestOnNext.value()
+                    }
+                }
             }
             override fun onPlayerError(e: PlaybackException) {
                 var cause: Throwable? = e.cause

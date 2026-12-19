@@ -117,6 +117,18 @@ object FileUtils {
     // ----------------------------------------------------------------------
     // ZIP — streams FileEntry list directly (no re-listing, no extra IPC)
     // ----------------------------------------------------------------------
+    private val PRECOMPRESSED_EXTS = setOf(
+        "mp4","mkv","mov","avi","flv","webm","m4v","3gp","ts","mpg","mpeg",
+        "mp3","aac","ogg","oga","opus","flac","m4a","wma","wav",
+        "jpg","jpeg","png","gif","webp","heic","heif","avif",
+        "zip","7z","rar","gz","bz2","xz","tar","tgz","tbz",
+        "apk","jar","aab","ipa","xapk",
+        "pdf","epub","mobi",
+    )
+
+    private fun isPrecompressed(name: String): Boolean =
+        name.substringAfterLast('.', "").lowercase() in PRECOMPRESSED_EXTS
+
     fun zipEntries(
         context: Context,
         entries: List<FileEntry>,
@@ -146,6 +158,14 @@ object FileUtils {
             // Recurse so nested files/folders are actually included in the archive
             for (child in children(e)) writeEntry(context, child, fullPath, zos, buf, children)
         } else {
+            // Already-compressed payloads (media/archives/images) gain 0-5% from DEFLATE and waste
+            // CPU — stream them at full storage/LAN speed instead. We can't use ZipEntry.STORED
+            // (requires pre-computed size+CRC which we don't have while streaming), so set the
+            // per-entry compression LEVEL to NO_COMPRESSION on the ZipOutputStream, then restore
+            // the default for text/doc/code entries.
+            val precompressed = isPrecompressed(e.name)
+            if (precompressed) zos.setLevel(java.util.zip.Deflater.NO_COMPRESSION)
+            else zos.setLevel(java.util.zip.Deflater.DEFAULT_COMPRESSION)
             zos.putNextEntry(ZipEntry(fullPath).also { it.time = e.lastModified })
             var stream: InputStream? = null
             try {
