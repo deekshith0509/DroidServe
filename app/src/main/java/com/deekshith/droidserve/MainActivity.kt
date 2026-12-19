@@ -453,7 +453,7 @@ fun DroidServeApp() {
                         qrBitmap?.let {
                             Image(it.asImageBitmap(), contentDescription = "QR — $url", modifier = Modifier.size(180.dp))
                             Spacer(Modifier.height(10.dp))
-                            TextButton(onClick = { shareQr(context, it) }) {
+                            TextButton(onClick = { scope.launch { shareQr(context, it) } }) {
                                 Icon(Icons.Default.Share, null, Modifier.size(15.dp)); Spacer(Modifier.width(4.dp)); Text("Share QR image")
                             }
                         }
@@ -480,11 +480,21 @@ private fun DiagnosticsCard(
     showHidden: Boolean, allowZip: Boolean, allowDownload: Boolean, autoStopMin: Int,
     keepAwake: Boolean, username: String, title: String
 ) {
-    var expanded by remember { mutableStateOf(true) }
+    var expanded by remember { mutableStateOf(false) }   // collapsed by default — cleaner landing UI
     val device  = remember { Diagnostics.device() }
     val app     = remember { Diagnostics.app(context) }
-    val storage = remember(tick / 5) { Diagnostics.storage(context) }   // refresh free space every ~5s
-    val ips     = remember(tick) { NetworkUtils.allIpv4() }
+    // Move blocking kernel/syscalls (statFs, NIC enumeration) off the Main thread. Only recompute
+    // while the card is actually expanded so a collapsed card costs zero.
+    var storage by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var ips by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    LaunchedEffect(expanded, tick / 5) {
+        if (!expanded) return@LaunchedEffect
+        storage = withContext(Dispatchers.IO) { Diagnostics.storage(context) }
+    }
+    LaunchedEffect(expanded, tick) {
+        if (!expanded) return@LaunchedEffect
+        ips = withContext(Dispatchers.IO) { NetworkUtils.allIpv4() }
+    }
 
     SectionCard("🛰️ Diagnostics", trailing = {
         IconButton(onClick = { expanded = !expanded }) {
@@ -560,7 +570,17 @@ private fun SendToTvCard(isRunning: Boolean, snackbar: SnackbarHostState, scope:
     var urlText by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
     var refresh by remember { mutableStateOf(0) }
-    val links = remember(refresh) { LinkStore.snapshot().second }
+    // Also re-read whenever the LinkStore version advances (pushed links from ShareActivity, Web UI,
+    // or /api/links/* during background polls), so the phone card auto-refreshes without the user.
+    var storeVersion by remember { mutableStateOf(0) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(1000)
+            val v = LinkStore.snapshot().first
+            if (v != storeVersion) storeVersion = v
+        }
+    }
+    val links = remember(refresh, storeVersion) { LinkStore.snapshot().second }
 
     fun send() {
         val u = urlText.trim()
@@ -713,11 +733,13 @@ private fun requestBatteryExemption(
     }
 }
 
-private fun shareQr(context: Context, bmp: Bitmap) {
+private suspend fun shareQr(context: Context, bmp: Bitmap) {
     try {
-        val file = File(context.cacheDir, "droidserve_qr.png")
-        FileOutputStream(file).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val uri = withContext(Dispatchers.IO) {
+            val file = File(context.cacheDir, "droidserve_qr.png")
+            FileOutputStream(file).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        }
         context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
             type = "image/png"; putExtra(Intent.EXTRA_STREAM, uri); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }, "Share QR"))
