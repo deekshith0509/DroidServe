@@ -806,7 +806,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
     private fun readBuiltinBundle(rawName: String): List<StreamLink> {
         val app = getApplication<Application>()
         val id = when (rawName) {
-            "hyderabad_telugu" -> R.raw.hyderabad_telugu
+            "my_channels" -> R.raw.my_channels
             else -> app.resources.getIdentifier(rawName, "raw", app.packageName)
         }
         if (id == 0) return emptyList()

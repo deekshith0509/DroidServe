@@ -12,7 +12,7 @@ import java.net.URL
  * The in-app "Discover" catalog: free IPTV bundles grouped into Featured / Languages / Countries /
  * Categories tabs. Featured + Languages are instant (static, no network); Countries/Categories are
  * fetched from iptv-org's API JSON. The **Featured** tab leads with a built-in, fully-offline
- * curated bundle shipped in the app (`res/raw/hyderabad_telugu.m3u`) — lift-and-shift, zero setup —
+ * curated bundle shipped in the app (`res/raw/my_channels.m3u`) — lift-and-shift, zero setup —
  * followed by one-tap picks that fetch iptv-org playlists. Everything parses on the TV with no phone.
  */
 object IptvCatalog {
@@ -40,7 +40,7 @@ object IptvCatalog {
 
     /** Instant, no-network. Leads with the shipped offline bundle, then popular one-tap iptv-org picks. */
     fun featured(): List<Entry> = listOf(
-        Entry("⭐ Hyderabad Telugu — built-in (offline)", "builtin:hyderabad_telugu", "hyderabad_telugu", builtin = true),
+        Entry("⭐ My Channels — built-in (offline)", "builtin:my_channels", "my_channels", builtin = true),
         // Indian regional languages
         Entry("Telugu", "$PL/languages/tel.m3u", "tel"),
         Entry("Hindi", "$PL/languages/hin.m3u", "hin"),
