@@ -122,10 +122,10 @@ class SavedStore(context: Context) {
         w.endObject()
     }
 
-    fun playlists(): List<SavedPlaylist> = ArrayList(playlistList)
-    fun channels(): List<StreamLink> = ArrayList(channelList)
-    fun isPlaylistSaved(name: String): Boolean = playlistList.any { it.name == name }
-    fun isChannelSaved(id: String): Boolean = channelList.any { it.id == id }
+    @Synchronized fun playlists(): List<SavedPlaylist> = ArrayList(playlistList)
+    @Synchronized fun channels(): List<StreamLink> = ArrayList(channelList)
+    @Synchronized fun isPlaylistSaved(name: String): Boolean = playlistList.any { it.name == name }
+    @Synchronized fun isChannelSaved(id: String): Boolean = channelList.any { it.id == id }
 
     /** Save newest-first; re-saving a name replaces it. No-op for an empty link list. Oversized
      *  playlists are trimmed to [MAX_CHANNELS] so the saved file (and next launch's load) stays bounded. */
@@ -151,6 +151,8 @@ class SavedStore(context: Context) {
     @Synchronized fun removeChannel(id: String) {
         if (channelList.removeAll { it.id == id }) persist()
     }
+
+    fun close() { io.shutdown() }
 
     // Snapshot on the caller's thread (cheap ref copy), then STREAM-write the file off-thread with
     // JsonWriter — no intermediate JSON tree or giant String, so even a 5k-channel playlist writes

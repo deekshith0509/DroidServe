@@ -28,7 +28,7 @@ class HistoryStore(context: Context) {
     }
 
     /** Snapshot of recent channels, newest first. */
-    fun get(): List<StreamLink> = ArrayList(cached)
+    @Synchronized fun get(): List<StreamLink> = ArrayList(cached)
 
     /** Record [link] as the most-recently-watched channel. No-op for blank URLs. */
     @Synchronized fun record(link: StreamLink) {

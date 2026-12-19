@@ -107,7 +107,7 @@ class SubnetScanner(context: Context) {
     private fun localSubnetPrefix(): String? {
         @Suppress("DEPRECATION")
         wifi?.connectionInfo?.ipAddress?.takeIf { it != 0 }?.let { raw ->
-            return "%d.%d.%d.".format(raw and 0xff, raw shr 8 and 0xff, raw shr 16 and 0xff)
+            return "${raw and 0xff}.${raw shr 8 and 0xff}.${raw shr 16 and 0xff}."
         }
         try {
             NetworkInterface.getNetworkInterfaces().asSequence()

@@ -214,10 +214,19 @@ fun ChannelPlayerScreen(
     }
 
     // Save resume position when leaving the channel (channel flip or screen navigation).
+    // Only persist for seekable VOD: live HLS has a sliding/dynamic window, so a saved position
+    // (isCurrentMediaItemDynamic) produces garbage seeks / failed joins on the next tune. A VOD
+    // watched to the end is cleared so it restarts next time instead of resuming at the credits.
     DisposableEffect(state.current.id) {
         onDispose {
             val pos = exo.currentPosition
-            if (pos > 3_000L) savePlaybackPosition(state.current.url, pos)
+            val dur = exo.duration
+            if (!exo.isCurrentMediaItemDynamic && dur > 0L && pos > 3_000L && pos < dur - 10_000L) {
+                savePlaybackPosition(state.current.url, pos)
+            } else if (!exo.isCurrentMediaItemDynamic && dur > 0L && pos >= dur - 10_000L) {
+                savePlaybackPosition(state.current.url, 0L) // finished VOD → clear stored resume
+            }
+            // live stream or unknown duration → never persist a resume position
         }
     }
 

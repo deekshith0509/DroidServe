@@ -1374,6 +1374,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         scanJob?.cancel()
         lastApkFile?.delete()
         exoPlayer.release()
+        saved.close()
         super.onCleared()
     }
 }
