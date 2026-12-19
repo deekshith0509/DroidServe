@@ -323,11 +323,14 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
     private var lastApkFile: java.io.File? = null
 
     private var musicAlbums: List<MusicAlbum> = emptyList()
+    private var musicFilter: String = ""   // persist so AlbumSongs→Back restores search
     private var musicContext: MusicAlbum? = null   // set when a song is played from the music UI
 
     private var client: DroidServeClient? = null
     private var rawEntries: List<RemoteEntry> = emptyList()
     private var currentPath: String = ""     // last opened folder, so the viewer can return to it
+    private var browseFilter: String = ""    // persist filter so Back from viewer/player preserves search
+    private var browseSort: SortMode = SortMode.DEFAULT
     private val folderFocus = HashMap<String, String>()  // path → name of the entry last opened there, to restore focus on Back
     private var pollJob: Job? = null
     private var linksJob: Job? = null
@@ -526,6 +529,8 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
                 if (!folderRequests.isCurrent(request)) return@launch
                 rawEntries = listing.entries
                 currentPath = path
+                browseFilter = ""           // new folder: clear filter/sort so we don't carry a stale query
+                browseSort = SortMode.DEFAULT
                 _screen.value = render(server, path, "", SortMode.DEFAULT)
             } catch (e: CancellationException) {
                 throw e
@@ -543,11 +548,13 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setFilter(text: String) {
         val cur = _screen.value as? UiScreen.Browse ?: return
+        browseFilter = text
         _screen.value = render(cur.server, cur.path, text, cur.sort)
     }
 
     fun setSort(mode: SortMode) {
         val cur = _screen.value as? UiScreen.Browse ?: return
+        browseSort = mode
         _screen.value = render(cur.server, cur.path, cur.filter, mode)
     }
 
@@ -592,7 +599,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         val server = (_screen.value as? UiScreen.Browse)?.server ?: return
         val request = connectionRequests.current()
         musicContext = null
-        _screen.value = UiScreen.MusicLibrary(server, musicAlbums, loading = musicAlbums.isEmpty())
+        _screen.value = UiScreen.MusicLibrary(server, musicAlbums, loading = musicAlbums.isEmpty(), filter = musicFilter)
         viewModelScope.launch {
             try {
                 val albums = withContext(Dispatchers.IO) {
@@ -613,6 +620,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setMusicFilter(text: String) {
+        musicFilter = text
         (_screen.value as? UiScreen.MusicLibrary)?.let { _screen.value = it.copy(filter = text) }
     }
 
@@ -922,14 +930,18 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         val guide = p.channels.firstNotNullOfOrNull { it.tvgUrl }
         val wanted = p.channels.mapNotNull { it.tvgId }.toSet()
         viewModelScope.launch {
-            val rows = coroutineScope {
+            // Load + parse the guide ONCE on IO (Epg single-flights the actual download), then resolve
+            // every channel's now/next from the in-memory map. Previously this fanned out one IO
+            // coroutine per channel (up to ~5000), all missing a cold cache at once and each pulling
+            // the multi-MB guide in parallel -> memory blow-up / OOM on a low-RAM TV.
+            val rows = withContext(Dispatchers.IO) {
+                val grouped = if (guide != null) Epg.programmes(guide, wanted) else null
+                val atMs = System.currentTimeMillis()
                 p.channels.mapIndexed { i, ch ->
-                    async(Dispatchers.IO) {
-                        val nn = if (guide != null && !ch.tvgId.isNullOrBlank())
-                            runCatching { Epg.nowNextFor(guide, ch.tvgId, wanted) }.getOrNull() else null
-                        GuideRow(i, ch, nn)
-                    }
-                }.awaitAll()
+                    val nn = if (grouped != null && !ch.tvgId.isNullOrBlank())
+                        Epg.nowNextFrom(grouped, ch.tvgId, atMs) else null
+                    GuideRow(i, ch, nn)
+                }
             }
             if (!connectionRequests.isCurrent(request)) return@launch
             (_screen.value as? UiScreen.EpgGuide)?.let { _screen.value = it.copy(rows = rows, loading = false) }
@@ -1184,10 +1196,13 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ── Home / saved items ────────────────────────────────────────────────────
+    // Preserve the Discovery screen's filter when returning from a sub-screen so the user's search
+    // query survives navigation (PlaylistDetail / Catalog / Auth → Back).
     private fun discoveryScreen(error: String? = null, connecting: Boolean = false, scanning: Boolean = false) =
         UiScreen.Discovery(
             servers = discovered.values.toList(), error = error, connecting = connecting, scanning = scanning,
             savedPlaylists = saved.playlists(), savedChannels = saved.channels(), showAll = showAll,
+            filter = (_screen.value as? UiScreen.Discovery)?.filter ?: "",
             lastChannel = loadLastChannel(), recentChannels = history.get(),
         )
 
@@ -1260,26 +1275,26 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
             is UiScreen.Auth -> { _screen.value = backToDiscovery(); return true }
             is UiScreen.Viewer -> {
                 // Return to the folder listing we came from, from cache (no refetch).
-                _screen.value = render(cur.server, currentPath, "", SortMode.DEFAULT)
+                _screen.value = render(cur.server, currentPath, browseFilter, browseSort)
                 return true
             }
             is UiScreen.AudioPlayer -> {
                 val mc = musicContext
                 _screen.value = if (mc != null) UiScreen.AlbumSongs(cur.server, mc)
-                                else render(cur.server, currentPath, "", SortMode.DEFAULT)
+                                else render(cur.server, currentPath, browseFilter, browseSort)
                 return true
             }
             is UiScreen.AlbumSongs -> {
-                _screen.value = UiScreen.MusicLibrary(cur.server, musicAlbums, loading = false)
+                _screen.value = UiScreen.MusicLibrary(cur.server, musicAlbums, loading = false, filter = musicFilter)
                 return true
             }
             is UiScreen.MusicLibrary -> {
                 musicContext = null
-                _screen.value = render(cur.server, currentPath, "", SortMode.DEFAULT)
+                _screen.value = render(cur.server, currentPath, browseFilter, browseSort)
                 return true
             }
             is UiScreen.Links -> {
-                _screen.value = render(cur.server, currentPath, "", SortMode.DEFAULT)
+                _screen.value = render(cur.server, currentPath, browseFilter, browseSort)
                 return true
             }
             is UiScreen.LinkGroup -> {
@@ -1300,7 +1315,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
             is UiScreen.EpgGuide -> { _screen.value = guidePlayer ?: discoveryScreen(); return true }
             is UiScreen.ApkInstall -> {
                 apkJob?.cancel()
-                _screen.value = render(cur.server, currentPath, "", SortMode.DEFAULT)
+                _screen.value = render(cur.server, currentPath, browseFilter, browseSort)
                 return true
             }
             is UiScreen.Browse -> {
@@ -1350,10 +1365,13 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         connectedCreds = null
         rawEntries = emptyList()
         currentPath = ""
+        browseFilter = ""
+        browseSort = SortMode.DEFAULT
         folderFocus.clear()
         streamLinks = emptyList()
         linkVersion = -1
         musicAlbums = emptyList()
+        musicFilter = ""
         musicContext = null
     }
 
