@@ -26,9 +26,16 @@ object VlcLauncher {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "audio/x-mpegurl")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        val pkgs = listOf("org.videolan.vlc", "com.mxtech.videoplayer.pro", "com.mxtech.videoplayer.ad")
+        val pkgs = listOf(
+            "org.videolan.vlc",
+            "com.mxtech.videoplayer.pro",
+            "com.mxtech.videoplayer.ad",
+            "org.xbmc.kodi",
+            "org.courville.nova",
+            "is.xyz.mpv"
+        )
         val target = pkgs.firstOrNull { pkg ->
             try { context.packageManager.getPackageInfo(pkg, 0); true } catch (_: Exception) { false }
         }
@@ -37,7 +44,10 @@ object VlcLauncher {
             context.startActivity(intent); true
         } catch (_: Exception) {
             try {
-                context.startActivity(Intent.createChooser(intent, "Open with")); true
+                intent.setPackage(null)
+                val chooser = Intent.createChooser(intent, "Open with")
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(chooser); true
             } catch (_: Exception) { false }
         }
     }

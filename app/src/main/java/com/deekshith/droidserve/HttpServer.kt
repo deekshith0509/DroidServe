@@ -347,13 +347,16 @@ class HttpServer(
                             s.tcpNoDelay = true
                             s.keepAlive = true
                             s.soTimeout = options.socketReadTimeoutMs
-                            ParcelFileDescriptor.fromSocket(s).use { pfd ->
-                                Os.setsockoptTimeval(
-                                    pfd.fileDescriptor,
-                                    OsConstants.SOL_SOCKET,
-                                    OsConstants.SO_SNDTIMEO,
-                                    StructTimeval.fromMillis(options.socketWriteTimeoutMs.toLong())
-                                )
+                            // SO_SNDTIMEO via Os.setsockoptTimeval/StructTimeval needs API 29+; skip on older (best-effort).
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                ParcelFileDescriptor.fromSocket(s).use { pfd ->
+                                    Os.setsockoptTimeval(
+                                        pfd.fileDescriptor,
+                                        OsConstants.SOL_SOCKET,
+                                        OsConstants.SO_SNDTIMEO,
+                                        StructTimeval.fromMillis(options.socketWriteTimeoutMs.toLong())
+                                    )
+                                }
                             }
                         }
                     }

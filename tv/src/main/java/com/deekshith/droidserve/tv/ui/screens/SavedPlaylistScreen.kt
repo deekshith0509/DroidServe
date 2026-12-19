@@ -94,7 +94,7 @@ fun SavedPlaylistScreen(
                         contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp),
                         modifier = Modifier.fillMaxSize(),
                     ) {
-                        items(shown.size, key = { shown[it].id }) { i ->
+                        items(shown.size, key = { "${shown[it].id}#$it" }) { i ->
                             val l = shown[i]
                             val mod = Modifier
                                 .onFocusChanged { if (it.hasFocus) focusedLink = l }

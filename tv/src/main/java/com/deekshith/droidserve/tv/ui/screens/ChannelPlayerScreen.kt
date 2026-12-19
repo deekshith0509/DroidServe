@@ -68,6 +68,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.compose.ui.viewinterop.AndroidView
+import com.deekshith.droidserve.tv.BufferingStallEvaluator
 import com.deekshith.droidserve.tv.PlaybackRetryBudget
 import com.deekshith.droidserve.tv.StreamLink
 import com.deekshith.droidserve.tv.UiScreen
@@ -301,10 +302,11 @@ fun ChannelPlayerScreen(
     // Keyed on playerState+retryCtr so it restarts on every new buffering session.
     LaunchedEffect(playerState, retryCtr) {
         if (playerState != Player.STATE_BUFFERING) return@LaunchedEffect
-        val posSnapshot = exo.bufferedPosition
+        val startBuffered = exo.bufferedPosition
+        val startPlayPos = exo.currentPosition
         delay(10_000L)
         if (playerState != Player.STATE_BUFFERING) return@LaunchedEffect
-        if (exo.bufferedPosition - posSnapshot < 50_000L) {
+        if (BufferingStallEvaluator.hasStalled(startBuffered, exo.bufferedPosition, startPlayPos, exo.currentPosition)) {
             val pos = exo.currentPosition
             if (pos > 3_000L) retryPositionMs = pos
             val attempt = retryBudget.error(android.os.SystemClock.elapsedRealtime())

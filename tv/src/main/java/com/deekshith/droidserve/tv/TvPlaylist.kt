@@ -24,7 +24,6 @@ object TvPlaylist {
         val out = ArrayList<StreamLink>()
         var title: String? = null; var group: String? = null; var logo: String? = null
         var tvgId: String? = null; var ua: String? = null; var ref: String? = null; var tvgUrl: String? = null
-        var n = 0
         var linesScanned = 0
         for (raw in lines) {
             if (out.size >= max) break
@@ -49,9 +48,10 @@ object TvPlaylist {
                 }
                 line.startsWith("#") -> {}
                 else -> {
-                    out.add(StreamLink("c$n", line, title ?: line.take(60),
+                    val label = title ?: line.take(60)
+                    out.add(StreamLink(channelId(line, label), line, label,
                         System.currentTimeMillis(), true, group, logo, tvgId, ua, ref, tvgUrl))
-                    n++; title = null; group = null; logo = null; tvgId = null; ua = null; ref = null
+                    title = null; group = null; logo = null; tvgId = null; ua = null; ref = null
                 }
             }
         }
@@ -81,4 +81,18 @@ object TvPlaylist {
     }
 
     private fun san(s: String): String = s.replace('\n', ' ').replace('\r', ' ').replace('"', '\'')
+
+    // Deterministic, content-derived channel id. Two playlists parsed separately no longer collide
+    // on "c0","c1",… (which made Discovery's distinctBy silently drop every channel of the second
+    // saved playlist and made saved-channel identity cross-contaminate). The same (url,label) in two
+    // sources resolves to the same id on purpose, so "saved" state follows the channel everywhere.
+    private fun channelId(url: String, label: String): String =
+        "ch_" + sha256Hex("${url.trim()}\u0000${label.trim()}").take(16)
+
+    private fun sha256Hex(s: String): String {
+        val d = java.security.MessageDigest.getInstance("SHA-256").digest(s.toByteArray(Charsets.UTF_8))
+        val sb = StringBuilder(d.size * 2)
+        for (b in d) { val v = b.toInt() and 0xFF; sb.append("0123456789abcdef"[v ushr 4]); sb.append("0123456789abcdef"[v and 0xF]) }
+        return sb.toString()
+    }
 }

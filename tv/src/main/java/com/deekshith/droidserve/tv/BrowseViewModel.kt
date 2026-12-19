@@ -711,6 +711,17 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         reportJob = viewModelScope.launch { withContext(Dispatchers.IO) { runCatching { DroidServeClient(base, u, p).reportNowPlaying(label, idx, total) } } }
     }
 
+    // Leaving the player entirely (Back): release the stream + hardware codecs so audio never keeps
+    // playing on the Home/Browse screen, and clear the phone's "now playing" so the web UI doesn't
+    // show a stale channel forever. NOT called when entering the EPG guide — that keeps audio warm.
+    private fun stopPlayer() {
+        runCatching { exoPlayer.stop(); exoPlayer.clearMediaItems() }
+        val base = connectedBase ?: return
+        val (u, p) = connectedCreds ?: ("" to null)
+        reportJob?.cancel()
+        reportJob = viewModelScope.launch { withContext(Dispatchers.IO) { runCatching { DroidServeClient(base, u, p).reportNowPlaying("", 0, 0) } } }
+    }
+
     private fun startRemoteLoop() {
         val request = connectionRequests.current()
         remoteJob?.cancel()
@@ -1148,6 +1159,9 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
                     val cmd = withContext(Dispatchers.IO) { poller.pollCast() }
                     if (!connectionRequests.isCurrent(request)) return@launch
                     if (cmd != null) {
+                        // A phone cast hands playback to an external player — pause any in-app stream
+                        // so we don't play two audio tracks at once.
+                        runCatching { if (exoPlayer.isPlaying) exoPlayer.pause() }
                         val req = OpenRequest(cmd.url, cmd.mime, cmd.subUrl)
                         _open.tryEmit(req)
                         (_screen.value as? UiScreen.Browse)?.let {
@@ -1276,6 +1290,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
                 if (cur.overlayOpen) { _screen.value = cur.copy(overlayOpen = false); return true }
                 saveLastChannel(cur.current)
                 epgJob?.cancel(); zapJob?.cancel(); stopRemoteLoop()
+                stopPlayer()   // release the stream/codecs + clear the phone's now-playing, don't leak audio onto Home
                 _screen.value = playerReturn ?: discoveryScreen()
                 playerReturn = null
                 return true

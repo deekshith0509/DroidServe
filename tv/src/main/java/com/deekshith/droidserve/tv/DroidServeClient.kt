@@ -275,7 +275,7 @@ class DroidServeClient(
             val code = conn.responseCode
             if (code == 401) throw AuthException()
             if (code !in 200..299) throw RuntimeException("HTTP $code")
-            val total = conn.contentLengthLong
+            val total = conn.getHeaderField("Content-Length")?.trim()?.toLongOrNull() ?: -1L
             dest.parentFile?.mkdirs()
             conn.inputStream.use { input ->
                 dest.outputStream().use { out ->
