@@ -6,7 +6,8 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LinkPipelineRegressionTest {
-    @After fun cleanup() { LinkStore.clear() }
+    @org.junit.Before fun allowLoopback() { StreamResolver.allowPrivateHostsForTests = true }
+    @After fun cleanup() { StreamResolver.allowPrivateHostsForTests = false; LinkStore.clear() }
 
     private class FixtureServer : NanoHTTPD("127.0.0.1", 0) {
         private val routes = java.util.concurrent.ConcurrentHashMap<String, () -> Response>()

@@ -41,7 +41,9 @@ class HttpServerRouteTest {
         // ContentResolver call — safe to pass without a real storage provider.
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val uri = Uri.parse("content://com.android.externalstorage.documents/tree/testroot")
-        server = HttpServer(ctx, uri, 0)
+        // allowPrivateHosts=true so loopback fixture-server fetches in import/refresh tests work.
+        // Production code defaults to false (SSRF guard).
+        server = HttpServer(ctx, uri, 0, ServerOptions(allowPrivateHosts = true))
         server.start()
         port = server.listeningPort
         LinkStore.clear()
@@ -229,6 +231,18 @@ class HttpServerRouteTest {
         val body = c.inputStream.readBytes().toString(Charsets.UTF_8)
         assertTrue(body.contains("\"added\":0"))
         c.disconnect()
+    }
+
+    @Test fun importPost_ssrfBlockedWhenPrivateHostsDisallowed() {
+        // A server with allowPrivateHosts=false (the production default) must reject ?url= pointing
+        // at loopback even though the same URL works when allowPrivateHosts=true (test setUp default).
+        val strict = startServerWithOptions(ServerOptions(), allowPrivate = false)
+        try {
+            val loopback = java.net.URLEncoder.encode("http://127.0.0.1:1/playlist.m3u", "UTF-8")
+            val c = open("/api/links/import?url=$loopback", strict.listeningPort)
+            assertEquals(400, c.responseCode)
+            c.disconnect()
+        } finally { strict.stop() }
     }
 
     @Test fun importPost_overEntryCap_trimsToCap() {
@@ -427,10 +441,10 @@ class HttpServerRouteTest {
         return conn
     }
 
-    private fun startServerWithOptions(opts: ServerOptions): HttpServer {
+    private fun startServerWithOptions(opts: ServerOptions, allowPrivate: Boolean = true): HttpServer {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val uri = Uri.parse("content://com.android.externalstorage.documents/tree/testroot")
-        return HttpServer(ctx, uri, 0, opts).also { it.start() }
+        return HttpServer(ctx, uri, 0, opts.copy(allowPrivateHosts = allowPrivate)).also { it.start() }
     }
 
     private fun basicHeader(user: String, pass: String): String =

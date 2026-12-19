@@ -19,6 +19,9 @@ object StreamResolver {
 
     data class Resolved(val url: String, val title: String?, val playable: Boolean)
 
+    // Allow unit tests to target loopback fixture servers; never set in production code.
+    @JvmField internal var allowPrivateHostsForTests = false
+
     /** What a pasted link actually is, once fetched. */
     sealed interface Outcome {
         /** A single thing to open: direct stream, HLS manifest, resolved watch-page, or raw link. */
@@ -232,13 +235,24 @@ object StreamResolver {
         code in 200..206 && (ctype.contains("video") || ctype.contains("audio") || ctype.contains("mpegurl") || ctype.contains("dash") || ctype.contains("octet-stream"))
     } catch (_: Exception) { false }
 
-    private fun open(url: String): HttpURLConnection =
-        (URL(url).openConnection() as HttpURLConnection).apply {
+    private fun open(url: String): HttpURLConnection {
+        if (!allowPrivateHostsForTests) {
+            try {
+                val host = URL(url).host.trimEnd('.')
+                java.net.InetAddress.getAllByName(host).forEach { addr ->
+                    if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isAnyLocalAddress)
+                        throw java.io.IOException("SSRF: private/loopback target blocked")
+                }
+            } catch (e: java.io.IOException) { throw e }
+             catch (_: Exception) {}
+        }
+        return (URL(url).openConnection() as HttpURLConnection).apply {
             instanceFollowRedirects = true
             connectTimeout = 6000
             readTimeout = 8000
             setRequestProperty("User-Agent", "Mozilla/5.0 (Android) DroidServe")
             setRequestProperty("Accept", "text/html,*/*")
         }
+    }
 
 }

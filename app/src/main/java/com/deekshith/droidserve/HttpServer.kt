@@ -134,6 +134,9 @@ data class ServerOptions(
     // Playlist import limits — cap body/URL fetch size and max entries per batch.
     val importMaxBytes: Int = 64 * 1024 * 1024, // 64 MB body guard (OOM/DoS only; any real playlist fits)
     val importMaxEntries: Int = MAX_IMPORT_ENTRIES,  // cap channels per import; protects the low-RAM TV it serves
+    // Server-side URL fetches (import, refresh) must not reach private/loopback addresses by default
+    // (SSRF). Set true only in unit tests that run a loopback fixture server.
+    val allowPrivateHosts: Boolean = false,
     // ── Uploads (browser → phone). The server is read-only unless this is on. ──
     val allowUploads: Boolean = false,          // master gate; off = write routes 404 and UI hides the affordance
     val maxUploadBytes: Long = 0L,              // 0 = unbounded; else per-file cap (declared length rejected early)
@@ -1155,7 +1158,20 @@ class HttpServer(
 
     private class PlaylistFetchException(val status: Response.Status, message: String) : IOException(message)
 
+    private fun isSsrfSafe(url: String): Boolean {
+        if (options.allowPrivateHosts) return true
+        return try {
+            val host = java.net.URL(url).host.trimEnd('.')
+            java.net.InetAddress.getAllByName(host).all { addr ->
+                !addr.isLoopbackAddress && !addr.isLinkLocalAddress &&
+                !addr.isAnyLocalAddress && !addr.isMulticastAddress
+            }
+        } catch (_: Exception) { false }
+    }
+
     private fun fetchPlaylist(url: String): Pair<String, String> {
+        if (!isSsrfSafe(url))
+            throw PlaylistFetchException(Response.Status.BAD_REQUEST, "URL targets a private or loopback address")
         val connection = java.net.URL(url).openConnection() as java.net.HttpURLConnection
         connection.connectTimeout = 8_000
         connection.readTimeout = 12_000
@@ -2098,7 +2114,7 @@ class HttpServer(
     }
 
     private fun errJson(status: Response.Status, msg: String): Response =
-        newFixedLengthResponse(status, "application/json", """{"error":"$msg"}""").also { cors(it) }
+        newFixedLengthResponse(status, "application/json", """{"error":"${ApiJson.escape(msg)}"}""").also { cors(it) }
 
     // -----------------------------------------------------------------------
     // Stream wrappers
