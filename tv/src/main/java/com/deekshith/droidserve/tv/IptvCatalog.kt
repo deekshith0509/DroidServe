@@ -4,6 +4,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -17,7 +18,11 @@ import java.net.URL
 object IptvCatalog {
     private const val API = "https://iptv-org.github.io/api"
     private const val PL = "https://iptv-org.github.io/iptv"
-    private const val MAX_BYTES = 64 * 1024 * 1024   // index.m3u is ~25MB; country/language dumps up to 50MB
+    // Byte ceiling only as a safety net against a pathological newline-free response; a real playlist
+    // stops being read much earlier, once MAX_CHANNELS is reached (see fetchBundle). The index/catalog
+    // JSON (countries/categories) is tiny, so it gets a far smaller cap.
+    private const val MAX_BUNDLE_BYTES = 64L * 1024 * 1024
+    private const val MAX_JSON_BYTES = 8 * 1024 * 1024
 
     /** [builtin] entries load from `res/raw/<code>.m3u`; the rest fetch [url]. */
     data class Entry(val label: String, val url: String, val code: String = "", val builtin: Boolean = false)
@@ -62,13 +67,21 @@ object IptvCatalog {
 
     /** Fetch the Countries + Categories index lists from iptv-org (in parallel). */
     suspend fun fetchRemote(): Pair<List<Entry>, List<Entry>> = withContext(Dispatchers.IO) {
-        val countriesD = async { runCatching { parseCountries(fetch("$API/countries.json")) }.getOrDefault(emptyList()) }
-        val categoriesD = async { runCatching { parseCategories(fetch("$API/categories.json")) }.getOrDefault(emptyList()) }
+        val countriesD = async { runCatching { parseCountries(fetchJson("$API/countries.json")) }.getOrDefault(emptyList()) }
+        val categoriesD = async { runCatching { parseCategories(fetchJson("$API/categories.json")) }.getOrDefault(emptyList()) }
         countriesD.await() to categoriesD.await()
     }
 
+    // Stream the playlist off the socket line-by-line and stop at MAX_CHANNELS — a full index.m3u is
+    // never buffered whole (reading it as one String, then re-copying to UTF-16, is what OOMed the TV).
     suspend fun fetchBundle(url: String): List<StreamLink> = withContext(Dispatchers.IO) {
-        TvPlaylist.parse(fetch(url))
+        val conn = open(url)
+        try {
+            if (conn.responseCode !in 200..299) throw RuntimeException("HTTP ${conn.responseCode}")
+            val gz = conn.contentEncoding?.contains("gzip", true) == true
+            val raw = if (gz) java.util.zip.GZIPInputStream(conn.inputStream) else conn.inputStream
+            raw.limited(MAX_BUNDLE_BYTES).bufferedReader().use { TvPlaylist.parseLines(it.lineSequence()) }
+        } finally { conn.disconnect() }
     }
 
     private fun parseCountries(json: String): List<Entry> {
@@ -97,17 +110,40 @@ object IptvCatalog {
         return list.sortedBy { it.label }
     }
 
-    private fun fetch(url: String): String {
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 8000; readTimeout = 20000
-            setRequestProperty("User-Agent", "DroidServe-TV")
-            setRequestProperty("Accept-Encoding", "gzip")
-        }
+    // Small index JSON (countries/categories) — bounded read; these are tens of KB, never huge.
+    private fun fetchJson(url: String): String {
+        val conn = open(url)
         try {
             if (conn.responseCode !in 200..299) throw RuntimeException("HTTP ${conn.responseCode}")
             val gz = conn.contentEncoding?.contains("gzip", true) == true
             val input = if (gz) java.util.zip.GZIPInputStream(conn.inputStream) else conn.inputStream
-            return input.use { it.readCapped(MAX_BYTES) }
+            return input.use { it.readCapped(MAX_JSON_BYTES) }
         } finally { conn.disconnect() }
     }
+
+    private fun open(url: String): HttpURLConnection =
+        (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 8000; readTimeout = 20000
+            setRequestProperty("User-Agent", "DroidServe-TV")
+            setRequestProperty("Accept-Encoding", "gzip")
+        }
+}
+
+/** Wrap a stream so it reports EOF after at most [max] bytes — a safety net for a response that
+ *  never sends a newline (so line-streaming can't be bounded by the channel cap alone). */
+private fun InputStream.limited(max: Long): InputStream = object : InputStream() {
+    private var remaining = max
+    override fun read(): Int {
+        if (remaining <= 0) return -1
+        val b = this@limited.read()
+        if (b >= 0) remaining--
+        return b
+    }
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (remaining <= 0) return -1
+        val n = this@limited.read(b, off, minOf(len.toLong(), remaining).toInt())
+        if (n > 0) remaining -= n
+        return n
+    }
+    override fun close() = this@limited.close()
 }

@@ -782,6 +782,8 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
             if (channels.isEmpty()) {
                 _screen.value = cur.copy(loadingBundle = null, error = "No channels found in “${entry.label}”")
             } else {
+                if (channels.size >= MAX_CHANNELS)
+                    _toast.tryEmit("Large list — showing the first $MAX_CHANNELS channels to keep this TV responsive")
                 _screen.value = cur.copy(loadingBundle = null)   // clean catalog is the player's return target
                 openChannelPlayer(channels, 0, title = entry.label)
             }

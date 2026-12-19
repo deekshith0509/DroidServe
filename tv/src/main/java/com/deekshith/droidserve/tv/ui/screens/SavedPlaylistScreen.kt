@@ -61,7 +61,8 @@ fun SavedPlaylistScreen(
     val firstFocus = remember { FocusRequester() }
     var menuOpen by remember { mutableStateOf(false) }
     var focusedLink by remember { mutableStateOf<StreamLink?>(null) }
-    val shown = state.shown
+    // filter + sort over up to MAX_CHANNELS items — memoize so focus-driven recompositions don't redo it.
+    val shown = remember(state.links, state.filter) { state.shown }
 
     Box(Modifier.fillMaxSize().onMenuKey(enabled = !menuOpen) { menuOpen = true }) {
         Column(

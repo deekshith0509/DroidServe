@@ -9,6 +9,15 @@ package com.deekshith.droidserve
  * (see [StreamResolver.classify] / [LinkClassifier]). Shared by the web `add` route, the Share
  * sheet, and the in-app field so all three behave identically.
  */
+/**
+ * Max channels one import / paste expands into. Bounds the phone's own memory while building the
+ * batch AND the `/api/links` payload it then serves — so a full global `index.m3u` (10k+ channels)
+ * can't be handed to a low-RAM Android TV in one shot (where it OOMs). Matches the TV-side ceiling.
+ * Every realistic regional/language/country playlist is far smaller, so this only trims the largest
+ * global dumps.
+ */
+const val MAX_IMPORT_ENTRIES = 5_000
+
 object LinkIngest {
 
     data class Result(
@@ -20,7 +29,7 @@ object LinkIngest {
         val playable: Boolean
     )
 
-    fun ingest(url: String, maxEntries: Int = Int.MAX_VALUE): Result =   // no cap; in-app card + share sheet use this
+    fun ingest(url: String, maxEntries: Int = MAX_IMPORT_ENTRIES): Result =   // in-app card + share sheet use this
         when (val o = StreamResolver.classify(url, maxEntries)) {
             is StreamResolver.Outcome.Single -> {
                 val (v, list) = LinkStore.add(o.url, o.title, o.playable)

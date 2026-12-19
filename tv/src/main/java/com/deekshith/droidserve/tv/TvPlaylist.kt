@@ -11,17 +11,25 @@ object TvPlaylist {
     private fun attr(line: String, name: String): String? =
         Regex("""$name="([^"]*)"""", RegexOption.IGNORE_CASE).find(line)?.groupValues?.get(1)?.trim()?.ifEmpty { null }
 
-    fun parse(text: String, max: Int = 100_000): List<StreamLink> {
-        val cleaned = text.removePrefix("\uFEFF")
+    /** Parse a whole in-memory playlist string (used for the small bundled offline bundle + tests). */
+    fun parse(text: String, max: Int = MAX_CHANNELS): List<StreamLink> =
+        parseLines(text.lineSequence(), max)
+
+    /**
+     * Streaming parse over a line [Sequence] \u2014 the caller can feed lines straight off a socket so a
+     * multi-MB `index.m3u` is never materialized as one String (that doubling is what OOMed the TV).
+     * Stops at [max] channels, so a huge list stops being read instead of being fully buffered.
+     */
+    fun parseLines(lines: Sequence<String>, max: Int = MAX_CHANNELS): List<StreamLink> {
         val out = ArrayList<StreamLink>()
         var title: String? = null; var group: String? = null; var logo: String? = null
         var tvgId: String? = null; var ua: String? = null; var ref: String? = null; var tvgUrl: String? = null
         var n = 0
         var linesScanned = 0
-        for (raw in cleaned.lineSequence()) {
+        for (raw in lines) {
             if (out.size >= max) break
             if (linesScanned++ >= 1_000_000) break
-            val line = raw.trim(); if (line.isEmpty()) continue
+            val line = raw.trim().removePrefix("\uFEFF"); if (line.isEmpty()) continue
             when {
                 line.startsWith("#EXTM3U", ignoreCase = true) ->
                     tvgUrl = attr(line, "url-tvg") ?: attr(line, "x-tvg-url") ?: tvgUrl

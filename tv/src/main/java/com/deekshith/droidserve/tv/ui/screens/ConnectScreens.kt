@@ -117,8 +117,14 @@ fun DiscoveryScreen(
     var focusedPlaylist by remember { mutableStateOf<String?>(null) }
     var focusedChannel by remember { mutableStateOf<SavedHit?>(null) }
 
-    val playlists = state.shownPlaylists
-    val channels = state.shownChannels
+    // Derived lists are filter/distinct/sort over up to MAX_CHANNELS items — memoize so D-pad focus
+    // movement (which recomposes often) doesn't re-run them every frame on a low-RAM stick.
+    val playlists = remember(state.savedPlaylists, state.filter) { state.shownPlaylists }
+    val channels = remember(state.savedChannels, state.savedPlaylists, state.filter) { state.shownChannels }
+    // Hoisted out of the grid body (remember isn't valid inside a LazyGridScope lambda).
+    val allLinks = remember(state.showAll, state.savedChannels, state.savedPlaylists, state.filter) {
+        if (state.showAll) state.allLinks else emptyList()
+    }
     val hasSaved = state.savedPlaylists.isNotEmpty() || state.savedChannels.isNotEmpty()
     val serversPresent = state.servers.isNotEmpty() && !state.connecting
     val focusFirstPlaylist = !serversPresent && playlists.isNotEmpty()
@@ -219,7 +225,7 @@ fun DiscoveryScreen(
             }
 
             if (state.showAll) {
-                val all = state.allLinks
+                val all = allLinks
                 if (all.isNotEmpty()) {
                     item(span = { GridItemSpan(maxLineSpan) }) { Spacer(Modifier.height(22.dp)); SectionLabel("All links") }
                     items(all.size, key = { "all:" + all[it].link.id }) { i ->

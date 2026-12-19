@@ -133,7 +133,7 @@ data class ServerOptions(
     val title: String = "DroidServe", // shown in the web UI header / tab
     // Playlist import limits — cap body/URL fetch size and max entries per batch.
     val importMaxBytes: Int = 64 * 1024 * 1024, // 64 MB body guard (OOM/DoS only; any real playlist fits)
-    val importMaxEntries: Int = Int.MAX_VALUE,  // no entry cap
+    val importMaxEntries: Int = MAX_IMPORT_ENTRIES,  // cap channels per import; protects the low-RAM TV it serves
     // ── Uploads (browser → phone). The server is read-only unless this is on. ──
     val allowUploads: Boolean = false,          // master gate; off = write routes 404 and UI hides the affordance
     val maxUploadBytes: Long = 0L,              // 0 = unbounded; else per-file cap (declared length rejected early)

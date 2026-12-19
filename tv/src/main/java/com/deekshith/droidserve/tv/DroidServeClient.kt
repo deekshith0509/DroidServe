@@ -1,5 +1,6 @@
 package com.deekshith.droidserve.tv
 
+import android.util.JsonReader
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -123,8 +124,13 @@ class DroidServeClient(
 
     /** Fetch the current streaming-links list. Returns (version, links newest-first). Blocks; run off-main. */
     fun fetchLinks(): Pair<Int, List<StreamLink>> {
-        val o = getJson("$baseUrl/api/links")
-        return o.optInt("version") to parseLinks(o)
+        val conn = open("$baseUrl/api/links").apply { setRequestProperty("Accept", "application/json") }
+        try {
+            val code = conn.responseCode
+            if (code == 401) throw AuthException()
+            if (code !in 200..299) throw RuntimeException("HTTP $code")
+            return conn.inputStream.use { parseLinksStream(it) }
+        } finally { conn.disconnect() }
     }
 
     /**
@@ -138,8 +144,7 @@ class DroidServeClient(
             if (code == 401) throw AuthException()
             if (code == 204) return null
             if (code !in 200..299) throw RuntimeException("HTTP $code")
-            val o = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
-            return o.optInt("version") to parseLinks(o)
+            return conn.inputStream.use { parseLinksStream(it) }
         } finally { conn.disconnect() }
     }
 
@@ -162,16 +167,56 @@ class DroidServeClient(
         } finally { conn.disconnect() }
     }
 
-    private fun parseLinks(o: JSONObject): List<StreamLink> {
-        val arr = o.optJSONArray("links") ?: return emptyList()
-        val out = ArrayList<StreamLink>(arr.length())
-        for (i in 0 until arr.length()) {
-            val l = arr.optJSONObject(i) ?: continue
-            fun s(k: String) = l.optString(k, "").takeIf { it.isNotEmpty() }
-            out.add(StreamLink(l.optString("id"), l.optString("url"), l.optString("label"), l.optLong("addedAt"), l.optBoolean("playable", true),
-                s("group"), s("logo"), s("tvgId"), s("userAgent"), s("referrer"), s("tvgUrl")))
+    // Stream the /api/links payload with JsonReader and stop at MAX_CHANNELS, so a phone serving a
+    // huge imported index can never hand the TV more objects than it can hold. (Building a full
+    // org.json tree over a multi-MB body is itself an OOM risk on a low-RAM stick.)
+    private fun parseLinksStream(input: InputStream): Pair<Int, List<StreamLink>> {
+        var version = 0
+        val out = ArrayList<StreamLink>()
+        JsonReader(input.reader(Charsets.UTF_8)).use { r ->
+            r.beginObject()
+            while (r.hasNext()) {
+                when (r.nextName()) {
+                    "version" -> version = r.nextInt()
+                    "links" -> {
+                        r.beginArray()
+                        while (r.hasNext()) {
+                            if (out.size >= MAX_CHANNELS) { r.skipValue(); continue }
+                            out.add(readLink(r))
+                        }
+                        r.endArray()
+                    }
+                    else -> r.skipValue()
+                }
+            }
+            r.endObject()
         }
-        return out
+        return version to out
+    }
+
+    private fun readLink(r: JsonReader): StreamLink {
+        var id = ""; var url = ""; var label = ""; var addedAt = 0L; var playable = true
+        var group: String? = null; var logo: String? = null; var tvgId: String? = null
+        var ua: String? = null; var ref: String? = null; var tvgUrl: String? = null
+        r.beginObject()
+        while (r.hasNext()) {
+            when (r.nextName()) {
+                "id" -> id = r.nextString()
+                "url" -> url = r.nextString()
+                "label" -> label = r.nextString()
+                "addedAt" -> addedAt = r.nextLong()
+                "playable" -> playable = r.nextBoolean()
+                "group" -> group = r.nextString().ifEmpty { null }
+                "logo" -> logo = r.nextString().ifEmpty { null }
+                "tvgId" -> tvgId = r.nextString().ifEmpty { null }
+                "userAgent" -> ua = r.nextString().ifEmpty { null }
+                "referrer" -> ref = r.nextString().ifEmpty { null }
+                "tvgUrl" -> tvgUrl = r.nextString().ifEmpty { null }
+                else -> r.skipValue()
+            }
+        }
+        r.endObject()
+        return StreamLink(id, url, label, addedAt, playable, group, logo, tvgId, ua, ref, tvgUrl)
     }
 
     private fun getJson(url: String): JSONObject {

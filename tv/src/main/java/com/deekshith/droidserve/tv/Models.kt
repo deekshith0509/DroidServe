@@ -1,5 +1,14 @@
 package com.deekshith.droidserve.tv
 
+/**
+ * Hard ceiling on how many channels the TV will hold from any single source (a catalog bundle, a
+ * saved playlist, or the phone's `/api/links`). A low-RAM stick (Fire TV) runs out of heap well
+ * before a full global `index.m3u` (10k+ channels) fits, so every ingest point stops here. Every
+ * realistic regional/language/country bundle is far smaller, so in practice this only trims the
+ * largest global dumps — the exact file that used to OOM the app on launch.
+ */
+const val MAX_CHANNELS = 5_000
+
 /** A DroidServe phone server discovered on the LAN. */
 data class DiscoveredServer(
     val name: String,

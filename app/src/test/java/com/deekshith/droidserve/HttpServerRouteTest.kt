@@ -231,6 +231,21 @@ class HttpServerRouteTest {
         c.disconnect()
     }
 
+    @Test fun importPost_overEntryCap_trimsToCap() {
+        // A playlist with more channels than importMaxEntries imports exactly the cap — the guard
+        // that stops a full index.m3u from being handed whole to (and OOMing) a low-RAM TV.
+        val capped = startServerWithOptions(ServerOptions(importMaxEntries = 3))
+        try {
+            val sb = StringBuilder("#EXTM3U\n")
+            repeat(10) { i -> sb.append("#EXTINF:-1,Chan $i\nrtsp://test/$i.ts\n") }
+            val c = post("/api/links/import", sb.toString(), "text/plain", capped.listeningPort)
+            assertEquals(200, c.responseCode)
+            val body = c.inputStream.readBytes().toString(Charsets.UTF_8)
+            assertTrue("import must cap at importMaxEntries=3, got: $body", body.contains("\"added\":3"))
+            c.disconnect()
+        } finally { capped.stop() }
+    }
+
     @Test fun crossOriginCannotReadOpenServerApi() {
         val reply = rawRequest("GET", "/api/links", mapOf("Origin" to "https://evil.example"))
         assertEquals(200, reply.first)
