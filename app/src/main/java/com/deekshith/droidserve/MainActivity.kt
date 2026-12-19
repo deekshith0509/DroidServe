@@ -128,6 +128,7 @@ fun DroidServeApp() {
     var updateTag by remember { mutableStateOf<String?>(null) }
     var updateUrl by remember { mutableStateOf<String?>(null) }
     var downloadingUpdate by remember { mutableStateOf(false) }
+    var updateProgress by remember { mutableStateOf(0) }
 
     // 1-second ticker so uptime / live stats refresh while running
     var tick by remember { mutableStateOf(0) }
@@ -301,16 +302,29 @@ fun DroidServeApp() {
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Text("Update available: $updateTag", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
-                            Text("Tap to download and install.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                            Text(
+                                if (downloadingUpdate) "Downloading…" else "Tap to download and install.",
+                                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            if (downloadingUpdate) {
+                                Spacer(Modifier.height(6.dp))
+                                LinearProgressIndicator(
+                                    progress = { updateProgress / 100f },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                                )
+                            }
                         }
                         Spacer(Modifier.width(8.dp))
                         if (downloadingUpdate) {
-                            CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                            Text("$updateProgress%", style = MaterialTheme.typography.labelMedium)
                         } else {
                             TextButton(onClick = {
                                 scope.launch {
-                                    downloadingUpdate = true
-                                    val file = try { downloadPhoneUpdate(context, updateUrl!!) } catch (_: Exception) { null }
+                                    downloadingUpdate = true; updateProgress = 0
+                                    val file = try {
+                                        downloadPhoneUpdate(context, updateUrl!!) { p -> updateProgress = p }
+                                    } catch (_: Exception) { null }
                                     downloadingUpdate = false
                                     if (file != null) context.installApk(file)
                                     else snackbar.showSnackbar("Download failed — check your connection")
@@ -927,23 +941,49 @@ private fun checkPhoneUpdate(context: Context): Pair<String, String>? {
     } catch (_: Exception) { return null }
 }
 
-private suspend fun downloadPhoneUpdate(context: Context, url: String): java.io.File =
+// GitHub redirects the download URL across hosts (github.com → objects.githubusercontent.com).
+// HttpURLConnection's auto-follow doesn't cross protocols reliably and can stall, so we follow
+// manually. Progress is reported on the caller coroutine via [onProgress] (0–100).
+private suspend fun downloadPhoneUpdate(context: Context, url: String, onProgress: (Int) -> Unit): java.io.File =
     withContext(Dispatchers.IO) {
         val dir = java.io.File(context.cacheDir, "update").also { it.mkdirs() }
         val dest = java.io.File(dir, "DroidServe-phone-update.apk")
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 10_000; conn.readTimeout = 60_000
-        val code = conn.responseCode
-        if (code !in 200..299) { conn.disconnect(); throw RuntimeException("HTTP $code") }
+        var current = url
+        var conn: HttpURLConnection? = null
         try {
-            conn.inputStream.use { input ->
-                dest.outputStream().use { out ->
-                    val buf = ByteArray(65536)
-                    while (true) { val n = input.read(buf); if (n < 0) break; out.write(buf, 0, n) }
+            repeat(5) {
+                conn?.disconnect()
+                conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = 10_000; readTimeout = 60_000
+                    setRequestProperty("User-Agent", "DroidServe")
                 }
+                val code = conn!!.responseCode
+                if (code in 300..399) {
+                    val loc = conn!!.getHeaderField("Location") ?: throw RuntimeException("Redirect without Location")
+                    current = if (loc.startsWith("http")) loc else URL(URL(current), loc).toString()
+                    return@repeat
+                }
+                if (code !in 200..299) throw RuntimeException("HTTP $code")
+                val total = conn!!.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
+                var done = 0L; var lastPct = -1
+                conn!!.inputStream.use { input ->
+                    dest.outputStream().use { out ->
+                        val buf = ByteArray(65536)
+                        while (true) {
+                            val n = input.read(buf); if (n < 0) break
+                            out.write(buf, 0, n); done += n
+                            if (total > 0) {
+                                val pct = ((done * 100) / total).toInt()
+                                if (pct != lastPct) { lastPct = pct; onProgress(pct) }
+                            }
+                        }
+                    }
+                }
+                return@withContext dest
             }
-        } finally { conn.disconnect() }
-        dest
+            throw RuntimeException("Too many redirects")
+        } finally { conn?.disconnect() }
     }
 
 private fun Context.installApk(file: java.io.File) {

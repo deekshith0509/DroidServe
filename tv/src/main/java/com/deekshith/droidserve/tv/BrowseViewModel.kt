@@ -330,6 +330,9 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
     private val _updateDownloading = MutableStateFlow(false)
     val updateDownloading: StateFlow<Boolean> = _updateDownloading.asStateFlow()
 
+    private val _updateProgress = MutableStateFlow(0)
+    val updateProgress: StateFlow<Int> = _updateProgress.asStateFlow()
+
     private var lastApkFile: java.io.File? = null
 
     private var musicAlbums: List<MusicAlbum> = emptyList()
@@ -1448,27 +1451,51 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
     fun downloadAndInstallUpdate() {
         val info = _updateInfo.value ?: return
         if (_updateDownloading.value) return
-        _updateDownloading.value = true
+        _updateDownloading.value = true; _updateProgress.value = 0
         viewModelScope.launch {
             try {
                 val app = getApplication<Application>()
                 val dir = java.io.File(app.cacheDir, "update").also { it.mkdirs() }
                 val dest = java.io.File(dir, "DroidServe-tv-update.apk")
                 withContext(Dispatchers.IO) {
-                    val conn = java.net.URL(info.url).openConnection() as java.net.HttpURLConnection
-                    conn.connectTimeout = 10_000; conn.readTimeout = 60_000
-                    val code = conn.responseCode
-                    if (code !in 200..299) { conn.disconnect(); throw RuntimeException("HTTP $code") }
+                    var current = info.url
+                    var conn: java.net.HttpURLConnection? = null
                     try {
-                        conn.inputStream.use { input ->
-                            dest.outputStream().use { out ->
-                                val buf = ByteArray(65536)
-                                while (true) { val n = input.read(buf); if (n < 0) break; out.write(buf, 0, n) }
+                        repeat(5) {
+                            conn?.disconnect()
+                            conn = (java.net.URL(current).openConnection() as java.net.HttpURLConnection).apply {
+                                instanceFollowRedirects = false
+                                connectTimeout = 10_000; readTimeout = 60_000
+                                setRequestProperty("User-Agent", "DroidServe")
                             }
+                            val code = conn!!.responseCode
+                            if (code in 300..399) {
+                                val loc = conn!!.getHeaderField("Location") ?: throw RuntimeException("Redirect without Location")
+                                current = if (loc.startsWith("http")) loc else java.net.URL(java.net.URL(current), loc).toString()
+                                return@repeat
+                            }
+                            if (code !in 200..299) throw RuntimeException("HTTP $code")
+                            val total = conn!!.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
+                            var done = 0L; var lastPct = -1
+                            conn!!.inputStream.use { input ->
+                                dest.outputStream().use { out ->
+                                    val buf = ByteArray(65536)
+                                    while (true) {
+                                        val n = input.read(buf); if (n < 0) break
+                                        out.write(buf, 0, n); done += n
+                                        if (total > 0) {
+                                            val pct = ((done * 100) / total).toInt()
+                                            if (pct != lastPct) { lastPct = pct; _updateProgress.value = pct }
+                                        }
+                                    }
+                                }
+                            }
+                            _install.tryEmit(dest)
+                            return@withContext
                         }
-                    } finally { conn.disconnect() }
+                        throw RuntimeException("Too many redirects")
+                    } finally { conn?.disconnect() }
                 }
-                _install.tryEmit(dest)
             } catch (e: Exception) {
                 _toast.tryEmit("Update failed: ${e.message}")
             } finally {

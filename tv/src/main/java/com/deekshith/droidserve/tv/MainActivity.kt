@@ -9,37 +9,19 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.deekshith.droidserve.tv.ui.DsColor
-import com.deekshith.droidserve.tv.ui.DsType
-import com.deekshith.droidserve.tv.ui.FocusContainer
-import com.deekshith.droidserve.tv.ui.DsIcon
-import com.deekshith.droidserve.tv.ui.DsIcons
 import com.deekshith.droidserve.tv.ui.LocalReduceMotion
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Text
 import com.deekshith.droidserve.tv.ui.screens.AlbumSongsScreen
 import com.deekshith.droidserve.tv.ui.screens.ApkInstallScreen
 import com.deekshith.droidserve.tv.ui.screens.AudioPlayerScreen
@@ -104,10 +86,11 @@ class MainActivity : ComponentActivity() {
                     val screen by vm.screen.collectAsStateWithLifecycle()
                     val updateInfo by vm.updateInfo.collectAsStateWithLifecycle()
                     val updDownloading by vm.updateDownloading.collectAsStateWithLifecycle()
+                    val updProgress by vm.updateProgress.collectAsStateWithLifecycle()
                     Box(Modifier.fillMaxSize().background(DsColor.Ink)) {
                         when (val s = screen) {
                             is UiScreen.PlaylistDetail -> SavedPlaylistScreen(s, vm::setPlaylistFilter, vm::onLinkClick, vm::removeSavedPlaylist, vm::saveChannelToHome, vm::removeSavedChannel, vm::isChannelSaved)
-                            is UiScreen.Discovery -> DiscoveryScreen(s, vm::connect, vm::connectManual, vm::rescan, vm::setDiscoveryFilter, vm::openSavedPlaylist, vm::onLinkClick, vm::removeSavedPlaylist, vm::removeSavedChannel, vm::saveChannelToHome, vm::isChannelSaved, vm::toggleShowAll, vm::openCatalog, vm::onLinkClick)
+                            is UiScreen.Discovery -> DiscoveryScreen(s, vm::connect, vm::connectManual, vm::rescan, vm::setDiscoveryFilter, vm::openSavedPlaylist, vm::onLinkClick, vm::removeSavedPlaylist, vm::removeSavedChannel, vm::saveChannelToHome, vm::isChannelSaved, vm::toggleShowAll, vm::openCatalog, vm::onLinkClick, updateInfo, updDownloading, updProgress, vm::downloadAndInstallUpdate)
                             is UiScreen.Auth -> AuthScreen(s, vm::submitAuth, vm::forgetSaved)
                             is UiScreen.Browse -> BrowseScreen(s, vm::onEntryClick, vm::setFilter, vm::setSort, vm::clearCastToast, vm::toggleView, vm::openMusic, vm::openLinks, vm::cycleDensity) { vm.openFolder(s.server, s.path) }
                             is UiScreen.Viewer -> ViewerScreen(s)
@@ -120,30 +103,6 @@ class MainActivity : ComponentActivity() {
                             is UiScreen.ChannelPlayer -> ChannelPlayerScreen(s, vm.exoPlayer, vm::getPlaybackPosition, vm::savePlaybackPosition, vm::channelPrev, vm::channelNext, vm::jumpToChannel, vm::setChannelOverlay, vm::pushZapDigit, vm::openCurrentExternally, vm::previousChannel, vm::saveCurrentPlayerToHome, vm::openEpgGuide, vm::playCurrentInVlc, vm::playAllInVlc, vm.vlcInstalled)
                             is UiScreen.Catalog -> DiscoverScreen(s, vm::selectCatalogTab, vm::loadBundle)
                             is UiScreen.EpgGuide -> EpgGuideScreen(s, vm::pickGuideChannel)
-                        }
-                        // Update banner pinned to top-end
-                        AnimatedVisibility(
-                            visible = updateInfo != null,
-                            modifier = Modifier.align(Alignment.TopEnd).padding(top = 16.dp, end = 24.dp)
-                        ) {
-                            FocusContainer(
-                                onClick = { vm.downloadAndInstallUpdate() },
-                                resting = DsColor.Ink2,
-                                shape = RoundedCornerShape(12.dp),
-                            ) { _ ->
-                                Row(
-                                    Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    DsIcon(DsIcons.Refresh, tint = DsColor.Amber, size = 20.dp)
-                                    Text("Update ${updateInfo?.tag ?: ""}", style = DsType.Item)
-                                    if (updDownloading) CircularProgressIndicator(
-                                        color = DsColor.Amber, strokeWidth = 2.dp,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
                         }
                     }
                 }

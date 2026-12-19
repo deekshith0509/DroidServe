@@ -42,6 +42,7 @@ import com.deekshith.droidserve.tv.DiscoveredServer
 import com.deekshith.droidserve.tv.SavedHit
 import com.deekshith.droidserve.tv.SavedPlaylist
 import com.deekshith.droidserve.tv.StreamLink
+import com.deekshith.droidserve.tv.UpdateInfo
 import com.deekshith.droidserve.tv.UiScreen
 import com.deekshith.droidserve.tv.ui.ContextAction
 import com.deekshith.droidserve.tv.ui.ContextMenu
@@ -108,6 +109,10 @@ fun DiscoveryScreen(
     onToggleShowAll: () -> Unit,
     onOpenCatalog: () -> Unit,
     onResume: (StreamLink) -> Unit = {},
+    updateInfo: UpdateInfo? = null,
+    updateDownloading: Boolean = false,
+    updateProgress: Int = 0,
+    onUpdate: () -> Unit = {},
 ) {
     val firstFocus = remember { FocusRequester() }
     val searchFocus = remember { FocusRequester() }
@@ -148,6 +153,15 @@ fun DiscoveryScreen(
                 Column {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text("DroidServe", style = DsType.Hero, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (updateInfo != null) {
+                            val updateLabel = when {
+                                updateDownloading && updateProgress > 0 -> "Updating $updateProgress%"
+                                updateDownloading -> "Updating…"
+                                else -> "Update ${updateInfo.tag}"
+                            }
+                            NavChip(updateLabel, DsIcons.Refresh, active = true) { if (!updateDownloading) onUpdate() }
+                            Spacer(Modifier.width(8.dp))
+                        }
                         NavChip("Discover", DsIcons.Video, active = false) { onOpenCatalog() }
                         if (hasSaved) {
                             Spacer(Modifier.width(8.dp))
