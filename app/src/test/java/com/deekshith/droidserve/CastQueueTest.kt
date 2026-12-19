@@ -52,4 +52,23 @@ class CastQueueTest {
         assertEquals("""http://h/a b.mp4?tok="x"""", o.getString("url"))
         assertEquals("video/mp4", o.getString("mime"))
     }
+
+    // A cast queued while no TV is listening must not fire hours later: anything older than
+    // 60s is discarded on the poll path, while a fresh command is still delivered.
+    @Test fun poll_discardsCommandOlderThan60s() {
+        val savedClock = CastQueue.clockMs
+        try {
+            var fakeNow = 10_000L
+            CastQueue.clockMs = { fakeNow }
+            CastQueue.clear()
+            CastQueue.cast("http://x/stale.mp4", "video/mp4")   // stamped at 10_000
+            fakeNow += 60_001L                                   // >60s elapses before a TV polls
+            assertNull("expired command must not be delivered", CastQueue.poll(40))
+            CastQueue.cast("http://x/fresh.mp4", "video/mp4")   // stamped at the new "now"
+            assertEquals("http://x/fresh.mp4", CastQueue.poll(500)?.url)
+        } finally {
+            CastQueue.clockMs = savedClock
+            CastQueue.clear()
+        }
+    }
 }

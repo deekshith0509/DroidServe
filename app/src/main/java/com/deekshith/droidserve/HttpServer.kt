@@ -286,7 +286,10 @@ class HttpServer(
     //     exceed the watchdog timeout, preventing them from pinning workers until the
     //     kernel TCP give-up (~15 min).
     private val LONG_POLL_WATCHDOG_MS = 28_000L
-    private val activePolls: MutableMap<String, Long> = Collections.synchronizedMap(HashMap())
+    // Keyed by monotonic ID so two polls from the same IP/endpoint don't overwrite each other.
+    private val pollCounter = java.util.concurrent.atomic.AtomicLong(0)
+    private data class PollEntry(val start: Long, val thread: Thread, val label: String)
+    private val activePolls: MutableMap<Long, PollEntry> = Collections.synchronizedMap(HashMap())
     @Volatile private var watchdogRunning = true
     private val watchdogThread: Thread = Thread({
         while (watchdogRunning) {
@@ -295,26 +298,23 @@ class HttpServer(
         }
     }, "ds-poll-watchdog").apply { isDaemon = true }
 
-    /// Register a long-poll start. Returns a cleanup action to unregister on completion.
     private fun registerPoll(endpoint: String): () -> Unit {
-        val key = "${sessionCurrent()?.remoteIpAddress ?: "?"}:$endpoint"
-        synchronized(activePolls) { activePolls[key] = SystemClock.elapsedRealtime() }
-        return {
-            synchronized(activePolls) { activePolls.remove(key) }
-        }
+        val id = pollCounter.incrementAndGet()
+        val ip = sessionCurrent()?.remoteIpAddress ?: "?"
+        activePolls[id] = PollEntry(SystemClock.elapsedRealtime(), Thread.currentThread(), "$ip:$endpoint")
+        return { activePolls.remove(id) }
     }
 
-    /// Check for overdue polls and evict them from tracking. Returns count removed.
     private fun watchdogPolls(): Int {
         val now = SystemClock.elapsedRealtime()
-        val overdue: MutableList<String> = ArrayList()
-        synchronized(activePolls) {
-            activePolls.forEach { (key, start) ->
-                if (now - start > LONG_POLL_WATCHDOG_MS) overdue.add(key)
-            }
-            overdue.forEach { activePolls.remove(it) }
+        val overdue = synchronized(activePolls) {
+            activePolls.entries.filter { now - it.value.start > LONG_POLL_WATCHDOG_MS }
+                .also { entries -> entries.forEach { activePolls.remove(it.key) } }
         }
-        overdue.forEach { key -> Log.w(TAG, "Long-poll watchdog: evicted overdue poll $key") }
+        overdue.forEach { e ->
+            Log.w(TAG, "Long-poll watchdog: interrupting overdue poll ${e.value.label}")
+            runCatching { e.value.thread.interrupt() }
+        }
         return overdue.size
     }
 
@@ -1481,8 +1481,11 @@ class HttpServer(
     // openFileDescriptor + FileInputStream hits the OS page cache directly,
     // avoiding the ContentResolver wrapper overhead vs openInputStream. Takes ownership of pfd.
     private fun fullResponse(pfd: ParcelFileDescriptor, mime: String, size: Long, disp: String): Response {
-        val stream = FileInputStream(pfd.fileDescriptor)
-        return newFixedLengthResponse(Response.Status.OK, mime, AutoCloseStream(stream, pfd), size).also {
+        val fis = FileInputStream(pfd.fileDescriptor)
+        val bufSize = minOf(size, 262_144L).coerceAtLeast(16_384L).toInt()
+        val autoClose = AutoCloseStream(fis, pfd)
+        val stream = java.io.BufferedInputStream(autoClose, bufSize)
+        return newFixedLengthResponse(Response.Status.OK, mime, stream, size).also {
             it.addHeader("Content-Disposition", disp)
             it.addHeader("Accept-Ranges", "bytes")
             cors(it)
@@ -1512,9 +1515,10 @@ class HttpServer(
             try { pfd.close() } catch (_: Exception) {}
             return errJson(Response.Status.INTERNAL_ERROR, "Cannot seek file")
         }
-        // 512KB buffer batches SAF/FUSE reads: each NanoHTTPD 16KB write drains in-memory cache
-        // instead of issuing a separate syscall, reducing per-read overhead at 100 Mbps.
-        val buffered = java.io.BufferedInputStream(fis, 524_288)
+        // Adaptive buffer: cap at 256 KB for large ranges, floor at 16 KB for small probes (1–4 KB
+        // seeks from ExoPlayer). Over-buffering a 1 KB probe triggers an unnecessary 512 KB FUSE read.
+        val bufSize = minOf(length, 262_144L).coerceAtLeast(16_384L).toInt()
+        val buffered = java.io.BufferedInputStream(fis, bufSize)
 
         return newFixedLengthResponse(
             Response.Status.PARTIAL_CONTENT, mime,
