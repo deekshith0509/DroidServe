@@ -12,6 +12,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.Settings
+import java.net.HttpURLConnection
+import java.net.URL
+import org.json.JSONObject
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -121,6 +125,10 @@ fun DroidServeApp() {
     var qrBitmap by remember { mutableStateOf<Bitmap?>(null) }
     val url = if (isRunning && serverIp.isNotEmpty()) "http://$serverIp:$serverPort" else ""
 
+    var updateTag by remember { mutableStateOf<String?>(null) }
+    var updateUrl by remember { mutableStateOf<String?>(null) }
+    var downloadingUpdate by remember { mutableStateOf(false) }
+
     // 1-second ticker so uptime / live stats refresh while running
     var tick by remember { mutableStateOf(0) }
     LaunchedEffect(isRunning) { while (isRunning) { delay(1000); tick++ } }
@@ -210,6 +218,15 @@ fun DroidServeApp() {
         qrBitmap = if (url.isNotEmpty()) withContext(Dispatchers.Default) { generateQrBitmap(url, 512) } else null
     }
 
+    // Clean stale update APK from previous session, then check GitHub for a newer release.
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            java.io.File(context.cacheDir, "update").listFiles()?.forEach { it.delete() }
+        }
+        val result = withContext(Dispatchers.IO) { checkPhoneUpdate(context) }
+        if (result != null) { updateTag = result.first; updateUrl = result.second }
+    }
+
     val dirPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
             if (persistFolderPermission(context, uri)) {
@@ -272,6 +289,37 @@ fun DroidServeApp() {
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+
+            // ── Update available ─────────────────────────────────────────────────
+            AnimatedVisibility(visible = updateTag != null) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+                ) {
+                    Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.ArrowUpward, null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Update available: $updateTag", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
+                            Text("Tap to download and install.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        if (downloadingUpdate) {
+                            CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                        } else {
+                            TextButton(onClick = {
+                                scope.launch {
+                                    downloadingUpdate = true
+                                    val file = try { downloadPhoneUpdate(context, updateUrl!!) } catch (_: Exception) { null }
+                                    downloadingUpdate = false
+                                    if (file != null) context.installApk(file)
+                                    else snackbar.showSnackbar("Download failed — check your connection")
+                                }
+                            }) { Text("Update") }
+                        }
+                    }
+                }
+            }
 
             // ── Folder ──────────────────────────────────────────────────────────
             SectionCard("📂 Folder") {
@@ -841,4 +889,72 @@ private fun loadSavedUri(context: Context): Uri? {
 private fun displayPath(context: Context): String {
     val uri = loadSavedUri(context) ?: return ""
     return uri.path?.substringAfterLast(':')?.let { "/$it" } ?: uri.toString()
+}
+
+// ── Auto-update helpers ───────────────────────────────────────────────────────
+
+private fun parseVer(s: String): List<Int> =
+    s.removePrefix("v").split(".").map { it.toIntOrNull() ?: 0 }
+
+private fun isNewer(remote: String, current: String): Boolean {
+    val r = parseVer(remote); val c = parseVer(current)
+    for (i in 0..2) { val ri = r.getOrElse(i) { 0 }; val ci = c.getOrElse(i) { 0 }; if (ri != ci) return ri > ci }
+    return false
+}
+
+private fun checkPhoneUpdate(context: Context): Pair<String, String>? {
+    try {
+        val conn = URL("https://api.github.com/repos/deekshith0509/DroidServe/releases/latest")
+            .openConnection() as HttpURLConnection
+        conn.connectTimeout = 5000; conn.readTimeout = 8000
+        conn.setRequestProperty("Accept", "application/vnd.github+json")
+        if (conn.responseCode != 200) { conn.disconnect(); return null }
+        val body = conn.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8)
+        conn.disconnect()
+        val json = JSONObject(body)
+        val tag = json.getString("tag_name")
+        val current = context.packageManager.getPackageInfo(context.packageName, 0).versionName
+            ?: return null
+        if (!isNewer(tag, current)) return null
+        val assets = json.getJSONArray("assets")
+        for (i in 0 until assets.length()) {
+            val a = assets.getJSONObject(i)
+            val name = a.getString("name")
+            if (name.contains("-phone-") && name.endsWith(".apk"))
+                return Pair(tag, a.getString("browser_download_url"))
+        }
+        return null
+    } catch (_: Exception) { return null }
+}
+
+private suspend fun downloadPhoneUpdate(context: Context, url: String): java.io.File =
+    withContext(Dispatchers.IO) {
+        val dir = java.io.File(context.cacheDir, "update").also { it.mkdirs() }
+        val dest = java.io.File(dir, "DroidServe-phone-update.apk")
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 10_000; conn.readTimeout = 60_000
+        val code = conn.responseCode
+        if (code !in 200..299) { conn.disconnect(); throw RuntimeException("HTTP $code") }
+        try {
+            conn.inputStream.use { input ->
+                dest.outputStream().use { out ->
+                    val buf = ByteArray(65536)
+                    while (true) { val n = input.read(buf); if (n < 0) break; out.write(buf, 0, n) }
+                }
+            }
+        } finally { conn.disconnect() }
+        dest
+    }
+
+private fun Context.installApk(file: java.io.File) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+        startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+            Uri.parse("package:$packageName")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        return
+    }
+    val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+    startActivity(Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, "application/vnd.android.package-archive")
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    })
 }

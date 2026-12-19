@@ -38,6 +38,9 @@ enum class CatalogTab { FEATURED, LANGUAGES, COUNTRIES, CATEGORIES }
 /** One row of the TV guide: a channel plus its now/next programme (null when no guide data). */
 data class GuideRow(val index: Int, val channel: StreamLink, val epg: EpgNowNext?)
 
+/** A newer GitHub release available for self-install. */
+data class UpdateInfo(val tag: String, val url: String)
+
 /** A media stream to hand to the OS default player (VLC/MX/etc) via ACTION_VIEW. */
 data class OpenRequest(
     val url: String,
@@ -320,6 +323,13 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
     // One-shot user-facing status messages the Activity shows as a Toast.
     private val _toast = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val toast: SharedFlow<String> = _toast.asSharedFlow()
+
+    private val _updateInfo = MutableStateFlow<UpdateInfo?>(null)
+    val updateInfo: StateFlow<UpdateInfo?> = _updateInfo.asStateFlow()
+
+    private val _updateDownloading = MutableStateFlow(false)
+    val updateDownloading: StateFlow<Boolean> = _updateDownloading.asStateFlow()
+
     private var lastApkFile: java.io.File? = null
 
     private var musicAlbums: List<MusicAlbum> = emptyList()
@@ -373,6 +383,7 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         // scanning saturates a weak TV's single Wi-Fi NIC and starves other tools (adb /
         // atvtools). The user can re-scan on demand from the picker.
         scanOnce()
+        viewModelScope.launch(Dispatchers.IO) { checkForUpdate() }
     }
 
     /** Run a single polite subnet sweep. No-op if one is already in flight. */
@@ -1395,6 +1406,75 @@ class BrowseViewModel(app: Application) : AndroidViewModel(app) {
         exoPlayer.release()
         saved.close()
         super.onCleared()
+    }
+
+    // ── Auto-update from GitHub releases ──────────────────────────────────────
+
+    private fun parseVer(s: String): List<Int> =
+        s.removePrefix("v").split(".").map { it.toIntOrNull() ?: 0 }
+
+    private fun isNewer(remote: String, current: String): Boolean {
+        val r = parseVer(remote); val c = parseVer(current)
+        for (i in 0..2) { val ri = r.getOrElse(i) { 0 }; val ci = c.getOrElse(i) { 0 }; if (ri != ci) return ri > ci }
+        return false
+    }
+
+    private fun checkForUpdate() {
+        try {
+            val conn = java.net.URL("https://api.github.com/repos/deekshith0509/DroidServe/releases/latest")
+                .openConnection() as java.net.HttpURLConnection
+            conn.connectTimeout = 5000; conn.readTimeout = 8000
+            conn.setRequestProperty("Accept", "application/vnd.github+json")
+            if (conn.responseCode != 200) { conn.disconnect(); return }
+            val body = conn.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8)
+            conn.disconnect()
+            val json = JSONObject(body)
+            val tag = json.getString("tag_name")
+            val app = getApplication<Application>()
+            val current = app.packageManager.getPackageInfo(app.packageName, 0).versionName ?: return
+            if (!isNewer(tag, current)) return
+            val assets = json.getJSONArray("assets")
+            for (i in 0 until assets.length()) {
+                val a = assets.getJSONObject(i)
+                val name = a.getString("name")
+                if (name.contains("-tv-") && name.endsWith(".apk")) {
+                    _updateInfo.value = UpdateInfo(tag, a.getString("browser_download_url"))
+                    return
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    fun downloadAndInstallUpdate() {
+        val info = _updateInfo.value ?: return
+        if (_updateDownloading.value) return
+        _updateDownloading.value = true
+        viewModelScope.launch {
+            try {
+                val app = getApplication<Application>()
+                val dir = java.io.File(app.cacheDir, "update").also { it.mkdirs() }
+                val dest = java.io.File(dir, "DroidServe-tv-update.apk")
+                withContext(Dispatchers.IO) {
+                    val conn = java.net.URL(info.url).openConnection() as java.net.HttpURLConnection
+                    conn.connectTimeout = 10_000; conn.readTimeout = 60_000
+                    val code = conn.responseCode
+                    if (code !in 200..299) { conn.disconnect(); throw RuntimeException("HTTP $code") }
+                    try {
+                        conn.inputStream.use { input ->
+                            dest.outputStream().use { out ->
+                                val buf = ByteArray(65536)
+                                while (true) { val n = input.read(buf); if (n < 0) break; out.write(buf, 0, n) }
+                            }
+                        }
+                    } finally { conn.disconnect() }
+                }
+                _install.tryEmit(dest)
+            } catch (e: Exception) {
+                _toast.tryEmit("Update failed: ${e.message}")
+            } finally {
+                _updateDownloading.value = false
+            }
+        }
     }
 }
 
